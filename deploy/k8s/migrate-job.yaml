@@ -1,0 +1,96 @@
+# PreSync Job: goose накатывает миграции до обновления Deployment (ArgoCD hook).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-migrations
+  namespace: shop
+  labels:
+    app.kubernetes.io/name: shop-api
+data:
+  00001_init.sql: |
+    -- +goose Up
+    CREATE TABLE IF NOT EXISTS users (
+        id         BIGSERIAL PRIMARY KEY,
+        name       TEXT        NOT NULL,
+        email      TEXT        NOT NULL UNIQUE,
+        balance    NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (balance >= 0),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS products (
+        id         BIGSERIAL PRIMARY KEY,
+        name       TEXT           NOT NULL,
+        price      NUMERIC(12, 2) NOT NULL CHECK (price > 0),
+        created_at TIMESTAMPTZ    NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS purchases (
+        id         BIGSERIAL PRIMARY KEY,
+        user_id    BIGINT         NOT NULL REFERENCES users(id),
+        product_id BIGINT         NOT NULL REFERENCES products(id),
+        amount     NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
+        created_at TIMESTAMPTZ    NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_purchases_user_id ON purchases(user_id);
+    CREATE INDEX IF NOT EXISTS idx_purchases_created_at ON purchases(created_at DESC);
+
+    INSERT INTO products (name, price)
+    SELECT * FROM (VALUES
+        ('Coffee', 3.50::numeric),
+        ('Notebook', 12.00::numeric),
+        ('Headphones', 79.99::numeric)
+    ) AS v(name, price)
+    WHERE NOT EXISTS (SELECT 1 FROM products LIMIT 1);
+
+    -- +goose Down
+    DROP TABLE IF EXISTS purchases;
+    DROP TABLE IF EXISTS products;
+    DROP TABLE IF EXISTS users;
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: shop-migrate
+  namespace: shop
+  labels:
+    app.kubernetes.io/name: shop-api
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: HookSucceeded
+spec:
+  ttlSecondsAfterFinished: 300
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: shop-migrate
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: goose
+          image: golang:1.22-alpine
+          env:
+            - name: GOOSE_DRIVER
+              value: postgres
+            - name: GOOSE_DBSTRING
+              valueFrom:
+                secretKeyRef:
+                  name: shop-db
+                  key: DATABASE_URL
+          volumeMounts:
+            - name: migrations
+              mountPath: /migrations
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              apk add --no-cache git >/dev/null
+              go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+              export PATH="$(go env GOPATH)/bin:$PATH"
+              goose -dir /migrations postgres "$GOOSE_DBSTRING" up
+      volumes:
+        - name: migrations
+          configMap:
+            name: shop-migrations

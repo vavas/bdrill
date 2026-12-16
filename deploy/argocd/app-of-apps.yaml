@@ -1,0 +1,23 @@
+# Опциональный app-of-apps: корневое Application, которое подтягивает
+# остальные Application-манифесты из deploy/argocd (кроме самого себя).
+# Удобно, когда приложений станет несколько.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: shop-root
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/vavas/bdrill.git
+    targetRevision: main
+    path: deploy/argocd
+    directory:
+      include: "application.yaml"
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
