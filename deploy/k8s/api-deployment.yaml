@@ -18,7 +18,7 @@ spec:
       containers:
         - name: shop-api
           # CI_IMAGE_LINE — GitHub Actions подменяет тег при пуше в main
-          image: ghcr.io/vavas/bdrill:main
+          image: ghcr.io/vavas/bdrill:4b7625f
           imagePullPolicy: Always
           ports:
             - name: http
