@@ -95,7 +95,9 @@ spec:
               apk add --no-cache git >/dev/null
               go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
               export PATH="$(go env GOPATH)/bin:$PATH"
-              goose -dir /migrations postgres "$GOOSE_DBSTRING" up
+              # goose v3 uses GOOSE_DRIVER / GOOSE_DBSTRING env; do not pass driver as argv
+              # (that yields: goose run: "postgres": no such command).
+              goose -dir /migrations up
       volumes:
         - name: migrations
           configMap:
