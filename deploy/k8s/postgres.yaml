@@ -5,10 +5,6 @@ metadata:
   namespace: shop
   labels:
     app.kubernetes.io/name: postgres
-  annotations:
-    # PreSync: DB must exist before shop-migrate Job (weight 0).
-    argocd.argoproj.io/hook: PreSync
-    argocd.argoproj.io/hook-weight: "-4"
 spec:
   clusterIP: None
   selector:
@@ -25,9 +21,6 @@ metadata:
   namespace: shop
   labels:
     app.kubernetes.io/name: postgres
-  annotations:
-    argocd.argoproj.io/hook: PreSync
-    argocd.argoproj.io/hook-weight: "-4"
 spec:
   serviceName: postgres
   replicas: 1

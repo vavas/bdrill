@@ -8,5 +8,4 @@ resources:
   - configmap.yaml
   - secret.yaml
   - postgres.yaml
-  - migrate-job.yaml
   - api-deployment.yaml

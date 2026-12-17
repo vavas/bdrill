@@ -122,9 +122,10 @@ push to main
    → docker push ghcr.io/.../bdrill:abc1234
    → git commit "bump image"
    → Argo CD sync
-   → PreSync Job (goose migrate)
    → Deployment rollout
 ```
+
+Миграции goose (`migrations/`) Argo не запускает — накатывайте вручную на сервере (`make migrate-up` / goose).
 
 Пакет GHCR по умолчанию private; для pull из кластера настройте `imagePullSecrets` или сделайте пакет public.
 
@@ -147,8 +148,7 @@ kubectl apply -f deploy/argocd/app-of-apps.yaml
 В манифесте включено:
 
 - `automated.prune: true` — удалять ресурсы, исчезнувшие из Git  
-- `automated.selfHeal: true` — откатывать ручные правки в кластере  
-- PreSync Job `shop-migrate` — миграции до обновления API
+- `automated.selfHeal: true` — откатывать ручные правки в кластере
 
 После push в `main` (и коммита нового image tag из Actions) деплой идёт **без ручного `kubectl apply`**.
 
@@ -184,5 +184,4 @@ kubectl -n argocd get application shop
 ## Примечания для обучения
 
 - Secret с паролем БД лежит в Git **только как учебный пример**. В проде — Sealed Secrets / External Secrets / Vault.
-- Job миграций ставит goose при каждом PreSync — для демо ок, в проде лучше свой образ с бинарём goose.
 - Образ в манифесте изначально `ghcr.io/vavas/bdrill:main`; после первого успешного CD-джоба тег станет коротким SHA.
