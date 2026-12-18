@@ -1,4 +1,4 @@
-.PHONY: tidy test run run-auth run-gateway migrate-up migrate-down migrate-auth-up compose-up compose-down docker-build
+.PHONY: tidy test build-all run run-auth run-gateway migrate-up migrate-down migrate-auth-up compose-up compose-down docker-build
 
 DATABASE_URL ?= postgres://postgres:1234@localhost:5432/shop?sslmode=disable
 JWT_SECRET ?= dev-only-change-me-32chars-min!!
@@ -7,7 +7,16 @@ tidy:
 	go mod tidy
 
 test:
-	go test ./...
+	go test ./... -count=1
+
+build-all:
+	mkdir -p bin
+	CGO_ENABLED=0 go build -o bin/gateway ./cmd/gateway
+	CGO_ENABLED=0 go build -o bin/auth-service ./cmd/auth
+	CGO_ENABLED=0 go build -o bin/restaurant-service ./cmd/restaurant
+	CGO_ENABLED=0 go build -o bin/order-service ./cmd/order
+	CGO_ENABLED=0 go build -o bin/delivery-service ./cmd/delivery
+	CGO_ENABLED=0 go build -o bin/menu-service ./cmd/menu
 
 run:
 	DATABASE_URL=$(DATABASE_URL) go run ./cmd/api
@@ -40,6 +49,9 @@ compose-down:
 	docker compose down -v
 
 docker-build:
-	docker build -t shop-api:local .
-	docker build -f Dockerfile.auth -t auth-service:local .
 	docker build -f Dockerfile.gateway -t gateway:local .
+	docker build -f Dockerfile.auth -t auth-service:local .
+	docker build -f Dockerfile.restaurant -t restaurant-service:local .
+	docker build -f Dockerfile.order -t order-service:local .
+	docker build -f Dockerfile.delivery -t delivery-service:local .
+	docker build -f Dockerfile.menu -t menu-service:local .

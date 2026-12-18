@@ -1,5 +1,5 @@
 # Учебный CI/CD пайплайн:
-# 1) CI: go test + build (shop-api, auth, gateway)
+# 1) CI: go test + build (gateway, auth, restaurant, order, delivery, menu)
 # 2) Build & push образов в ghcr.io (multi-arch)
 # 3) CD: bump image tags в K8s-манифестах → Argo CD auto-sync
 name: CI/CD
@@ -12,9 +12,12 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_SHOP: ${{ github.repository }}
   IMAGE_AUTH: ${{ github.repository }}-auth
   IMAGE_GATEWAY: ${{ github.repository }}-gateway
+  IMAGE_RESTAURANT: ${{ github.repository }}-restaurant
+  IMAGE_ORDER: ${{ github.repository }}-order
+  IMAGE_DELIVERY: ${{ github.repository }}-delivery
+  IMAGE_MENU: ${{ github.repository }}-menu
 
 jobs:
   ci:
@@ -41,9 +44,12 @@ jobs:
 
       - name: Build binaries
         run: |
-          CGO_ENABLED=0 go build -o bin/shop-api ./cmd/api
-          CGO_ENABLED=0 go build -o bin/auth-service ./cmd/auth
           CGO_ENABLED=0 go build -o bin/gateway ./cmd/gateway
+          CGO_ENABLED=0 go build -o bin/auth-service ./cmd/auth
+          CGO_ENABLED=0 go build -o bin/restaurant-service ./cmd/restaurant
+          CGO_ENABLED=0 go build -o bin/order-service ./cmd/order
+          CGO_ENABLED=0 go build -o bin/delivery-service ./cmd/delivery
+          CGO_ENABLED=0 go build -o bin/menu-service ./cmd/menu
 
   docker:
     name: Build & Push images
@@ -73,15 +79,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker metadata (shop-api)
-        id: meta_shop
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_SHOP }}
-          tags: |
-            type=raw,value=${{ steps.vars.outputs.tag }}
-            type=raw,value=main
-
       - name: Docker metadata (auth)
         id: meta_auth
         uses: docker/metadata-action@v5
@@ -100,17 +97,41 @@ jobs:
             type=raw,value=${{ steps.vars.outputs.tag }}
             type=raw,value=main
 
-      - name: Build and push shop-api
-        uses: docker/build-push-action@v6
+      - name: Docker metadata (restaurant)
+        id: meta_restaurant
+        uses: docker/metadata-action@v5
         with:
-          context: .
-          file: Dockerfile
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta_shop.outputs.tags }}
-          labels: ${{ steps.meta_shop.outputs.labels }}
-          cache-from: type=gha,scope=shop-api
-          cache-to: type=gha,mode=max,scope=shop-api
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_RESTAURANT }}
+          tags: |
+            type=raw,value=${{ steps.vars.outputs.tag }}
+            type=raw,value=main
+
+      - name: Docker metadata (order)
+        id: meta_order
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_ORDER }}
+          tags: |
+            type=raw,value=${{ steps.vars.outputs.tag }}
+            type=raw,value=main
+
+      - name: Docker metadata (delivery)
+        id: meta_delivery
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_DELIVERY }}
+          tags: |
+            type=raw,value=${{ steps.vars.outputs.tag }}
+            type=raw,value=main
+
+      - name: Docker metadata (menu)
+        id: meta_menu
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_MENU }}
+          tags: |
+            type=raw,value=${{ steps.vars.outputs.tag }}
+            type=raw,value=main
 
       - name: Build and push auth-service
         uses: docker/build-push-action@v6
@@ -135,6 +156,54 @@ jobs:
           labels: ${{ steps.meta_gateway.outputs.labels }}
           cache-from: type=gha,scope=gateway
           cache-to: type=gha,mode=max,scope=gateway
+
+      - name: Build and push restaurant-service
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.restaurant
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta_restaurant.outputs.tags }}
+          labels: ${{ steps.meta_restaurant.outputs.labels }}
+          cache-from: type=gha,scope=restaurant
+          cache-to: type=gha,mode=max,scope=restaurant
+
+      - name: Build and push order-service
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.order
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta_order.outputs.tags }}
+          labels: ${{ steps.meta_order.outputs.labels }}
+          cache-from: type=gha,scope=order
+          cache-to: type=gha,mode=max,scope=order
+
+      - name: Build and push delivery-service
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.delivery
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta_delivery.outputs.tags }}
+          labels: ${{ steps.meta_delivery.outputs.labels }}
+          cache-from: type=gha,scope=delivery
+          cache-to: type=gha,mode=max,scope=delivery
+
+      - name: Build and push menu-service
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.menu
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta_menu.outputs.tags }}
+          labels: ${{ steps.meta_menu.outputs.labels }}
+          cache-from: type=gha,scope=menu
+          cache-to: type=gha,mode=max,scope=menu
 
   cd:
     name: Update manifests (GitOps)
@@ -169,11 +238,14 @@ jobs:
             echo "Updated $file → $image"
           }
 
-          bump deploy/k8s/api-deployment.yaml     "CI_IMAGE_LINE"         "${REGISTRY}/${OWNER_REPO_LC}:${TAG_LC}"
-          bump deploy/k8s/auth-deployment.yaml    "CI_AUTH_IMAGE_LINE"    "${REGISTRY}/${OWNER_REPO_LC}-auth:${TAG_LC}"
-          bump deploy/k8s/gateway-deployment.yaml "CI_GATEWAY_IMAGE_LINE" "${REGISTRY}/${OWNER_REPO_LC}-gateway:${TAG_LC}"
+          bump deploy/k8s/auth-deployment.yaml       "CI_AUTH_IMAGE_LINE"       "${REGISTRY}/${OWNER_REPO_LC}-auth:${TAG_LC}"
+          bump deploy/k8s/gateway-deployment.yaml    "CI_GATEWAY_IMAGE_LINE"    "${REGISTRY}/${OWNER_REPO_LC}-gateway:${TAG_LC}"
+          bump deploy/k8s/restaurant-deployment.yaml "CI_RESTAURANT_IMAGE_LINE" "${REGISTRY}/${OWNER_REPO_LC}-restaurant:${TAG_LC}"
+          bump deploy/k8s/order-deployment.yaml      "CI_ORDER_IMAGE_LINE"      "${REGISTRY}/${OWNER_REPO_LC}-order:${TAG_LC}"
+          bump deploy/k8s/delivery-deployment.yaml   "CI_DELIVERY_IMAGE_LINE"   "${REGISTRY}/${OWNER_REPO_LC}-delivery:${TAG_LC}"
+          bump deploy/k8s/menu-deployment.yaml       "CI_MENU_IMAGE_LINE"       "${REGISTRY}/${OWNER_REPO_LC}-menu:${TAG_LC}"
 
-          grep -n "image:" deploy/k8s/api-deployment.yaml deploy/k8s/auth-deployment.yaml deploy/k8s/gateway-deployment.yaml
+          grep -n "image:" deploy/k8s/*-deployment.yaml
 
       - name: Commit and push (triggers Argo CD)
         run: |
@@ -186,6 +258,11 @@ jobs:
             exit 0
           fi
 
-          git add deploy/k8s/api-deployment.yaml deploy/k8s/auth-deployment.yaml deploy/k8s/gateway-deployment.yaml
-          git commit -m "chore(deploy): bump saas images to ${{ needs.docker.outputs.tag }}"
+          git add deploy/k8s/auth-deployment.yaml \
+                  deploy/k8s/gateway-deployment.yaml \
+                  deploy/k8s/restaurant-deployment.yaml \
+                  deploy/k8s/order-deployment.yaml \
+                  deploy/k8s/delivery-deployment.yaml \
+                  deploy/k8s/menu-deployment.yaml
+          git commit -m "chore(deploy): bump food saas images to ${{ needs.docker.outputs.tag }}"
           git push

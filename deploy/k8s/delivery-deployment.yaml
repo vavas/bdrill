@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: delivery-service
+  namespace: food
+  labels:
+    app.kubernetes.io/name: delivery-service
+    app.kubernetes.io/part-of: food
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: delivery-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: delivery-service
+    spec:
+      containers:
+        - name: delivery-service
+          # CI_DELIVERY_IMAGE_LINE
+          image: ghcr.io/vavas/bdrill-delivery:main
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: HTTP_ADDR
+              value: ":8080"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: delivery-service
+  namespace: food
+  labels:
+    app.kubernetes.io/name: delivery-service
+    app.kubernetes.io/part-of: food
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: delivery-service
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
