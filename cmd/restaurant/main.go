@@ -41,7 +41,10 @@ func main() {
 	}
 
 	svc := restaurant.NewService(store)
-	srv := restaurant.NewServer(svc)
+	srv := restaurant.NewServer(svc, restaurant.AuthConfig{
+		JWTSecret: cfg.JWTSecret,
+		OpsAPIKey: cfg.OpsAPIKey,
+	})
 
 	publisher := restaurant.NewKafkaPublisher(cfg.KafkaBrokers)
 	defer publisher.Close()

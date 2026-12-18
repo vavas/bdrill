@@ -17,6 +17,9 @@ func NewService(store Repository) *Service {
 }
 
 func (s *Service) Create(ctx context.Context, tenantID string, req CreateRestaurantRequest) (*Restaurant, error) {
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, fmt.Errorf("%w: tenant_id is required", ErrInvalidRequest)
+	}
 	if strings.TrimSpace(req.Name) == "" {
 		return nil, fmt.Errorf("%w: name is required", ErrInvalidRequest)
 	}
@@ -73,9 +76,9 @@ func (s *Service) Create(ctx context.Context, tenantID string, req CreateRestaur
 		Region:       region,
 		RestaurantID: id,
 		Payload: map[string]any{
-			"name":    r.Name,
-			"status":  r.Status,
-			"city":    r.Location.City,
+			"name":     r.Name,
+			"status":   r.Status,
+			"city":     r.Location.City,
 			"cuisines": r.Cuisines,
 		},
 	}
@@ -85,18 +88,37 @@ func (s *Service) Create(ctx context.Context, tenantID string, req CreateRestaur
 	return r, nil
 }
 
-func (s *Service) Get(ctx context.Context, restaurantID string) (*Restaurant, error) {
-	return s.store.Get(ctx, restaurantID)
+func (s *Service) Get(ctx context.Context, tenantID, restaurantID string) (*Restaurant, error) {
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, fmt.Errorf("%w: tenant_id is required", ErrInvalidRequest)
+	}
+	r, err := s.store.Get(ctx, restaurantID)
+	if err != nil {
+		return nil, err
+	}
+	if r.TenantID != tenantID {
+		return nil, ErrForbidden
+	}
+	return r, nil
 }
 
-func (s *Service) List(ctx context.Context, region, city, cuisine string) ([]Restaurant, error) {
-	return s.store.List(ctx, strings.ToLower(strings.TrimSpace(region)), strings.TrimSpace(city), strings.TrimSpace(cuisine))
+func (s *Service) List(ctx context.Context, tenantID, region, city, cuisine string) ([]Restaurant, error) {
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, fmt.Errorf("%w: tenant_id is required", ErrInvalidRequest)
+	}
+	return s.store.List(ctx, tenantID, strings.ToLower(strings.TrimSpace(region)), strings.TrimSpace(city), strings.TrimSpace(cuisine))
 }
 
-func (s *Service) Patch(ctx context.Context, restaurantID string, req PatchRestaurantRequest) (*Restaurant, error) {
+func (s *Service) Patch(ctx context.Context, tenantID, restaurantID string, req PatchRestaurantRequest) (*Restaurant, error) {
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, fmt.Errorf("%w: tenant_id is required", ErrInvalidRequest)
+	}
 	cur, err := s.store.Get(ctx, restaurantID)
 	if err != nil {
 		return nil, err
+	}
+	if cur.TenantID != tenantID {
+		return nil, ErrForbidden
 	}
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)

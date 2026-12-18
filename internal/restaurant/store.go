@@ -13,6 +13,8 @@ import (
 var (
 	ErrNotFound       = errors.New("restaurant not found")
 	ErrInvalidRequest = errors.New("invalid request")
+	ErrForbidden      = errors.New("forbidden")
+	ErrUnauthorized   = errors.New("unauthorized")
 )
 
 // Store is the Postgres repository.
@@ -105,13 +107,18 @@ FROM restaurants WHERE restaurant_id = $1`, restaurantID)
 	return scanRestaurant(row)
 }
 
-func (s *Store) List(ctx context.Context, region, city, cuisine string) ([]Restaurant, error) {
+func (s *Store) List(ctx context.Context, tenantID, region, city, cuisine string) ([]Restaurant, error) {
 	q := `
 SELECT restaurant_id, tenant_id, name, region, status, cuisines_json, timezone, country_code,
        location_json, hours_json, created_at, updated_at
 FROM restaurants WHERE 1=1`
-	args := make([]any, 0, 3)
+	args := make([]any, 0, 4)
 	n := 1
+	if tenantID != "" {
+		q += fmt.Sprintf(" AND tenant_id = $%d", n)
+		args = append(args, tenantID)
+		n++
+	}
 	if region != "" {
 		q += fmt.Sprintf(" AND region = $%d", n)
 		args = append(args, region)

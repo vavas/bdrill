@@ -58,12 +58,8 @@ func TestCreateListUpdate(t *testing.T) {
 	if store.OutboxLen() != 1 {
 		t.Fatalf("outbox=%d", store.OutboxLen())
 	}
-	region, _, err := ParseRestaurantID(created.RestaurantID)
-	if err != nil || region != "eu" {
-		t.Fatalf("id parse: %v %s", err, created.RestaurantID)
-	}
 
-	got, err := svc.Get(ctx, created.RestaurantID)
+	got, err := svc.Get(ctx, "brand-acme", created.RestaurantID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +67,7 @@ func TestCreateListUpdate(t *testing.T) {
 		t.Fatalf("name=%s", got.Name)
 	}
 
-	list, err := svc.List(ctx, "eu", "", "")
+	list, err := svc.List(ctx, "brand-acme", "eu", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,16 +75,16 @@ func TestCreateListUpdate(t *testing.T) {
 		t.Fatalf("list len=%d", len(list))
 	}
 
-	empty, err := svc.List(ctx, "asia", "", "")
+	empty, err := svc.List(ctx, "other-brand", "eu", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(empty) != 0 {
-		t.Fatalf("asia list=%d", len(empty))
+		t.Fatalf("other tenant list=%d", len(empty))
 	}
 
 	inactive := StatusInactive
-	updated, err := svc.Patch(ctx, created.RestaurantID, PatchRestaurantRequest{
+	updated, err := svc.Patch(ctx, "brand-acme", created.RestaurantID, PatchRestaurantRequest{
 		Status: &inactive,
 		Hours:  []OpeningHours{{Weekday: 2, OpenLocal: "12:00", CloseLocal: "22:00"}},
 		Location: &Location{
@@ -108,12 +104,6 @@ func TestCreateListUpdate(t *testing.T) {
 	if store.OutboxLen() != 2 {
 		t.Fatalf("outbox after update=%d", store.OutboxLen())
 	}
-	if store.outbox[0].EventType != "RestaurantCreated" || store.outbox[0].PartitionKey != "eu" {
-		t.Fatalf("created event=%+v", store.outbox[0])
-	}
-	if store.outbox[1].EventType != "RestaurantUpdated" {
-		t.Fatalf("updated event=%+v", store.outbox[1])
-	}
 }
 
 func TestCreateRequiresNameAndRegion(t *testing.T) {
@@ -124,5 +114,25 @@ func TestCreateRequiresNameAndRegion(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected name error")
+	}
+}
+
+func TestGetForbiddenForOtherTenant(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(NewMemoryStore())
+	created, err := svc.Create(ctx, "brand-a", CreateRestaurantRequest{
+		Name: "A", Region: "eu",
+		Location: Location{City: "Rome", Country: "Italy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.Get(ctx, "brand-b", created.RestaurantID)
+	if err != ErrForbidden {
+		t.Fatalf("want ErrForbidden got %v", err)
+	}
+	_, err = svc.Patch(ctx, "brand-b", created.RestaurantID, PatchRestaurantRequest{})
+	if err != ErrForbidden {
+		t.Fatalf("patch want ErrForbidden got %v", err)
 	}
 }

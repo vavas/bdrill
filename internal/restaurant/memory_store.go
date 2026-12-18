@@ -50,11 +50,14 @@ func (m *MemoryStore) Get(_ context.Context, restaurantID string) (*Restaurant, 
 	return cloneRestaurant(r), nil
 }
 
-func (m *MemoryStore) List(_ context.Context, region, city, cuisine string) ([]Restaurant, error) {
+func (m *MemoryStore) List(_ context.Context, tenantID, region, city, cuisine string) ([]Restaurant, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []Restaurant
 	for _, r := range m.restaurants {
+		if tenantID != "" && r.TenantID != tenantID {
+			continue
+		}
 		if region != "" && r.Region != region {
 			continue
 		}
