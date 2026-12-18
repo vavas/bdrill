@@ -10,14 +10,22 @@ import (
 
 const Issuer = "bdrill-auth"
 
+const RoleOps = "ops"
+
 // Claims are embedded in the GVT JWT.
 type Claims struct {
 	UserID int64  `json:"uid"`
 	Email  string `json:"email"`
+	Role   string `json:"role,omitempty"`
 	jwt.RegisteredClaims
 }
 
 func Issue(secret []byte, userID int64, email string, ttl time.Duration) (string, error) {
+	return IssueWithRole(secret, userID, email, "", ttl)
+}
+
+// IssueWithRole issues a GVT with an optional role (e.g. RoleOps for restaurant mutations).
+func IssueWithRole(secret []byte, userID int64, email, role string, ttl time.Duration) (string, error) {
 	if len(secret) == 0 {
 		return "", fmt.Errorf("jwt secret is empty")
 	}
@@ -25,6 +33,7 @@ func Issue(secret []byte, userID int64, email string, ttl time.Duration) (string
 	claims := Claims{
 		UserID: userID,
 		Email:  email,
+		Role:   role,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    Issuer,
 			Subject:   fmt.Sprintf("%d", userID),

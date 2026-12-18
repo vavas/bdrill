@@ -27,6 +27,24 @@ spec:
           env:
             - name: HTTP_ADDR
               value: ":8080"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: shop-db
+                  key: DATABASE_URL
+            - name: KAFKA_BROKERS
+              value: "kafka:9092"
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: shop-db
+                  key: JWT_SECRET
+            - name: OPS_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: shop-db
+                  key: OPS_API_KEY
+                  optional: true
           readinessProbe:
             httpGet:
               path: /healthz
