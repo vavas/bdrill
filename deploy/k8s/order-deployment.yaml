@@ -27,6 +27,21 @@ spec:
           env:
             - name: HTTP_ADDR
               value: ":8080"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: shop-db
+                  key: DATABASE_URL
+            - name: REDIS_ADDR
+              value: "redis:6379"
+            - name: KAFKA_BROKERS
+              value: "kafka:9092"
+            - name: MENU_SERVICE_URL
+              value: "http://menu-service"
+            - name: PRICING_SERVICE_URL
+              value: "http://pricing-service"
+            - name: ORDER_STUB_CLIENTS
+              value: "true"
           readinessProbe:
             httpGet:
               path: /healthz
