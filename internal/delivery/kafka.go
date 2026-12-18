@@ -3,6 +3,8 @@ package delivery
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -87,7 +89,6 @@ func (r *OutboxRelay) flush(ctx context.Context) error {
 }
 
 // OrderEventConsumer consumes orders.events (group delivery-service).
-// On OrderCreated with fulfillment=delivery, creates and auto-assigns a delivery.
 type OrderEventConsumer struct {
 	reader *kafka.Reader
 	svc    *Service
@@ -120,6 +121,11 @@ func (c *OrderEventConsumer) Run(ctx context.Context) {
 		}
 		if err := c.handle(ctx, msg.Value); err != nil {
 			log.Printf("delivery kafka handle: %v", err)
+			// Permanent validation errors: commit to avoid poison-pill loops.
+			// Transient errors (DB, no courier): do NOT commit so the message is retried.
+			if !errors.Is(err, ErrInvalidRequest) {
+				continue
+			}
 		}
 		if err := c.reader.CommitMessages(ctx, msg); err != nil {
 			log.Printf("delivery kafka commit: %v", err)
@@ -130,11 +136,20 @@ func (c *OrderEventConsumer) Run(ctx context.Context) {
 func (c *OrderEventConsumer) handle(ctx context.Context, raw []byte) error {
 	var env EventEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return err
+		return fmtInvalidJSON(err)
 	}
-	if env.EventType != "OrderCreated" {
+	switch env.EventType {
+	case "OrderCancelled":
+		_, err := c.svc.CancelByOrder(ctx, env.OrderID)
+		return err
+	case "OrderCreated":
+		return c.handleOrderCreated(ctx, env)
+	default:
 		return nil
 	}
+}
+
+func (c *OrderEventConsumer) handleOrderCreated(ctx context.Context, env EventEnvelope) error {
 	fulfillment, _ := env.Payload["fulfillment"].(string)
 	if fulfillment != "" && fulfillment != "delivery" {
 		return nil
@@ -152,7 +167,6 @@ func (c *OrderEventConsumer) handle(ctx context.Context, raw []byte) error {
 	if dropoff, ok := payloadAddress(env.Payload, "dropoff"); ok {
 		req.Dropoff = dropoff
 	}
-	// Fallback: restaurant coords as pickup, dropoff from flat lat/lng if present.
 	if req.Pickup.Lat == 0 && req.Pickup.Lng == 0 {
 		if lat, lng, ok := payloadLatLng(env.Payload, "pickup_lat", "pickup_lng"); ok {
 			req.Pickup = AddressPoint{Lat: lat, Lng: lng}
@@ -163,8 +177,15 @@ func (c *OrderEventConsumer) handle(ctx context.Context, raw []byte) error {
 			req.Dropoff = AddressPoint{Lat: lat, Lng: lng}
 		}
 	}
+	if !hasCoords(req.Pickup) || !hasCoords(req.Dropoff) {
+		return fmt.Errorf("%w: OrderCreated missing pickup/dropoff coordinates", ErrInvalidRequest)
+	}
 	_, err := c.svc.CreateFromOrder(ctx, req)
 	return err
+}
+
+func fmtInvalidJSON(err error) error {
+	return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 }
 
 func (c *OrderEventConsumer) Close() error {

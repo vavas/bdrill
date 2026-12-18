@@ -18,6 +18,7 @@ type Order struct {
 	Total        string      `json:"total"`
 	Items        []OrderItem `json:"items"`
 	Dropoff      *Dropoff    `json:"dropoff,omitempty"`
+	Pickup       *Dropoff    `json:"pickup,omitempty"`
 	CreatedAt    time.Time   `json:"created_at"`
 	UpdatedAt    time.Time   `json:"updated_at"`
 }
@@ -45,6 +46,7 @@ type CreateOrderRequest struct {
 	Items        []OrderItem `json:"items"`
 	Fulfillment  string      `json:"fulfillment"` // delivery | pickup
 	Dropoff      *Dropoff    `json:"dropoff,omitempty"`
+	Pickup       *Dropoff    `json:"pickup,omitempty"` // restaurant / pickup coords for delivery
 	Currency     string      `json:"currency,omitempty"`
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -113,7 +114,7 @@ VALUES ($1,$2,$3,$4,$5)`,
 	return tx.Commit(ctx)
 }
 
-func (s *Store) UpdateDeliveryWithOutbox(ctx context.Context, d *Delivery, env EventEnvelope) error {
+func (s *Store) UpdateDeliveryWithOutboxIfStatus(ctx context.Context, d *Delivery, env EventEnvelope, fromStatus string) error {
 	pickupJSON, err := json.Marshal(d.Pickup)
 	if err != nil {
 		return err
@@ -141,15 +142,15 @@ func (s *Store) UpdateDeliveryWithOutbox(ctx context.Context, d *Delivery, env E
 UPDATE deliveries SET
   courier_id=$2, status=$3, pickup_json=$4, dropoff_json=$5,
   eta_seconds=$6, zone_radius_m=$7, updated_at=$8
-WHERE delivery_id=$1`,
+WHERE delivery_id=$1 AND status=$9`,
 		d.DeliveryID, courier, d.Status, pickupJSON, dropoffJSON,
-		d.ETASeconds, d.ZoneRadiusM, d.UpdatedAt,
+		d.ETASeconds, d.ZoneRadiusM, d.UpdatedAt, fromStatus,
 	)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+		return ErrConflict
 	}
 	_, err = tx.Exec(ctx, `
 INSERT INTO delivery_outbox (event_id, event_type, topic, partition_key, payload_json)
@@ -158,6 +159,166 @@ VALUES ($1,$2,$3,$4,$5)`,
 	)
 	if err != nil {
 		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) HasActiveDeliveryForCourier(ctx context.Context, courierID string) (bool, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `
+SELECT COUNT(*) FROM deliveries
+WHERE courier_id=$1 AND status IN ('assigned','picked_up','out_for_delivery')`, courierID).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func (s *Store) ClaimCourierBusy(ctx context.Context, courierID string, now time.Time) error {
+	tag, err := s.pool.Exec(ctx, `
+UPDATE couriers SET status=$2, updated_at=$3
+WHERE courier_id=$1 AND status=$4`,
+		courierID, CourierBusy, now, CourierAvailable,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (s *Store) ReleaseCourierAvailable(ctx context.Context, courierID string, now time.Time) error {
+	tag, err := s.pool.Exec(ctx, `
+UPDATE couriers SET status=$2, updated_at=$3 WHERE courier_id=$1`,
+		courierID, CourierAvailable, now,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) AssignCreateAtomic(ctx context.Context, d *Delivery, courierID string, env EventEnvelope, now time.Time) error {
+	pickupJSON, err := json.Marshal(d.Pickup)
+	if err != nil {
+		return err
+	}
+	dropoffJSON, err := json.Marshal(d.Dropoff)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+UPDATE couriers SET status=$2, updated_at=$3
+WHERE courier_id=$1 AND status=$4`,
+		courierID, CourierBusy, now, CourierAvailable,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+
+	_, err = tx.Exec(ctx, `
+INSERT INTO deliveries (
+  delivery_id, order_id, tenant_id, restaurant_id, region, courier_id, status,
+  pickup_json, dropoff_json, eta_seconds, zone_radius_m, created_at, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+		d.DeliveryID, d.OrderID, d.TenantID, d.RestaurantID, d.Region, courierID, d.Status,
+		pickupJSON, dropoffJSON, d.ETASeconds, d.ZoneRadiusM, d.CreatedAt, d.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("insert delivery: %w", err)
+	}
+	_, err = tx.Exec(ctx, `
+INSERT INTO delivery_outbox (event_id, event_type, topic, partition_key, payload_json)
+VALUES ($1,$2,$3,$4,$5)`,
+		env.EventID, env.EventType, "delivery.events", d.RestaurantID, payload,
+	)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) AssignUpdateAtomic(ctx context.Context, d *Delivery, fromStatus, newCourierID, prevCourierID string, env EventEnvelope, now time.Time) error {
+	pickupJSON, err := json.Marshal(d.Pickup)
+	if err != nil {
+		return err
+	}
+	dropoffJSON, err := json.Marshal(d.Dropoff)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	if newCourierID != prevCourierID {
+		tag, err := tx.Exec(ctx, `
+UPDATE couriers SET status=$2, updated_at=$3
+WHERE courier_id=$1 AND status=$4`,
+			newCourierID, CourierBusy, now, CourierAvailable,
+		)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrConflict
+		}
+	}
+
+	tag, err := tx.Exec(ctx, `
+UPDATE deliveries SET
+  courier_id=$2, status=$3, pickup_json=$4, dropoff_json=$5,
+  eta_seconds=$6, zone_radius_m=$7, updated_at=$8
+WHERE delivery_id=$1 AND status=$9`,
+		d.DeliveryID, newCourierID, d.Status, pickupJSON, dropoffJSON,
+		d.ETASeconds, d.ZoneRadiusM, d.UpdatedAt, fromStatus,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	_, err = tx.Exec(ctx, `
+INSERT INTO delivery_outbox (event_id, event_type, topic, partition_key, payload_json)
+VALUES ($1,$2,$3,$4,$5)`,
+		env.EventID, env.EventType, "delivery.events", d.RestaurantID, payload,
+	)
+	if err != nil {
+		return err
+	}
+	if prevCourierID != "" && prevCourierID != newCourierID {
+		_, err = tx.Exec(ctx, `
+UPDATE couriers SET status=$2, updated_at=$3 WHERE courier_id=$1`,
+			prevCourierID, CourierAvailable, now,
+		)
+		if err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

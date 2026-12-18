@@ -9,11 +9,12 @@ import (
 
 // Server exposes delivery-service HTTP API.
 type Server struct {
-	svc *Service
+	svc  *Service
+	auth AuthConfig
 }
 
-func NewServer(svc *Service) *Server {
-	return &Server{svc: svc}
+func NewServer(svc *Service, auth AuthConfig) *Server {
+	return &Server{svc: svc, auth: auth}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -35,22 +36,69 @@ func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (s *Server) requireTenantAuth(w http.ResponseWriter, r *http.Request) (tenantID string, ok bool) {
+	if !s.auth.isAuthenticated(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required: Bearer GVT or X-Ops-API-Key"})
+		return "", false
+	}
+	tenantID = requireTenant(r)
+	if tenantID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "X-Tenant-ID is required"})
+		return "", false
+	}
+	return tenantID, true
+}
+
+func (s *Server) requireOpsTenant(w http.ResponseWriter, r *http.Request) (tenantID string, ok bool) {
+	if !s.auth.isOpsAuthorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "ops auth required: X-Ops-API-Key or Bearer GVT with role=ops"})
+		return "", false
+	}
+	tenantID = requireTenant(r)
+	if tenantID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "X-Tenant-ID is required"})
+		return "", false
+	}
+	return tenantID, true
+}
+
 func (s *Server) getDelivery(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := s.requireTenantAuth(w, r)
+	if !ok {
+		return
+	}
 	d, err := s.svc.GetDelivery(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, err)
+		return
+	}
+	if d.TenantID != tenantID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "tenant mismatch"})
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
 }
 
 func (s *Server) assignDelivery(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := s.requireOpsTenant(w, r)
+	if !ok {
+		return
+	}
 	var req AssignRequest
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 			return
 		}
+	}
+	existing, err := s.svc.GetDelivery(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if existing.TenantID != tenantID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "tenant mismatch"})
+		return
 	}
 	d, err := s.svc.AssignCourier(r.Context(), r.PathValue("id"), req.CourierID)
 	if err != nil {
@@ -61,9 +109,22 @@ func (s *Server) assignDelivery(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) transitionDelivery(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := s.requireOpsTenant(w, r)
+	if !ok {
+		return
+	}
 	var req TransitionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	existing, err := s.svc.GetDelivery(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if existing.TenantID != tenantID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "tenant mismatch"})
 		return
 	}
 	d, err := s.svc.Transition(r.Context(), r.PathValue("id"), req.Status)
@@ -75,7 +136,15 @@ func (s *Server) transitionDelivery(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listCouriers(w http.ResponseWriter, r *http.Request) {
+	_, ok := s.requireTenantAuth(w, r)
+	if !ok {
+		return
+	}
 	restaurantID := r.URL.Query().Get("restaurant_id")
+	if restaurantID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "restaurant_id is required"})
+		return
+	}
 	status := r.URL.Query().Get("status")
 	if status == "" {
 		status = CourierAvailable
@@ -95,6 +164,10 @@ func (s *Server) listCouriers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createCourier(w http.ResponseWriter, r *http.Request) {
+	_, ok := s.requireOpsTenant(w, r)
+	if !ok {
+		return
+	}
 	var req CreateCourierRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -109,6 +182,10 @@ func (s *Server) createCourier(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) patchCourierStatus(w http.ResponseWriter, r *http.Request) {
+	_, ok := s.requireOpsTenant(w, r)
+	if !ok {
+		return
+	}
 	var req PatchCourierStatusRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})

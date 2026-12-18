@@ -153,6 +153,8 @@ func (c *EventConsumer) handle(ctx context.Context, raw []byte) error {
 		to = StatusOutForDelivery
 	case "DeliveryDelivered":
 		to = StatusDelivered
+	case "DeliveryFailed":
+		to = StatusCancelled
 	case "PaymentAuthorized":
 		to = StatusConfirmed
 	case "PaymentVoided", "PaymentFailed":

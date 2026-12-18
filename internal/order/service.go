@@ -80,6 +80,7 @@ func (s *Service) Create(ctx context.Context, idemKey, tenantID, userID string, 
 		Total:        quote.Total,
 		Items:        items,
 		Dropoff:      req.Dropoff,
+		Pickup:       req.Pickup,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
@@ -103,6 +104,8 @@ func (s *Service) Create(ctx context.Context, idemKey, tenantID, userID string, 
 			"total":       quote.Total,
 			"currency":    quote.Currency,
 			"fulfillment": req.Fulfillment,
+			"dropoff":     req.Dropoff,
+			"pickup":      req.Pickup,
 		},
 	}
 

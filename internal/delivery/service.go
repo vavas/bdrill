@@ -63,6 +63,15 @@ func (s *Service) PatchCourierStatus(ctx context.Context, courierID string, req 
 	if err != nil {
 		return nil, err
 	}
+	if req.Status == CourierAvailable || req.Status == CourierOffline {
+		active, err := s.store.HasActiveDeliveryForCourier(ctx, courierID)
+		if err != nil {
+			return nil, err
+		}
+		if active {
+			return nil, fmt.Errorf("%w: courier has an active delivery", ErrConflict)
+		}
+	}
 	c.Status = req.Status
 	if req.Lat != nil {
 		c.Lat = *req.Lat
@@ -82,12 +91,18 @@ func (s *Service) GetDelivery(ctx context.Context, deliveryID string) (*Delivery
 	return s.store.GetDelivery(ctx, deliveryID)
 }
 
+func hasCoords(p AddressPoint) bool {
+	return p.Lat != 0 || p.Lng != 0
+}
+
 // CreateFromOrder builds a delivery for OrderCreated and auto-assigns the nearest
-// available courier in the restaurant zone. Status becomes out_for_delivery and
-// DeliveryAssigned is written to the outbox (partition key = restaurant_id).
+// available courier in zone. Status is assigned (FSM start); DeliveryAssigned outbox.
 func (s *Service) CreateFromOrder(ctx context.Context, req CreateDeliveryRequest) (*Delivery, error) {
 	if req.OrderID == "" || req.RestaurantID == "" || req.Region == "" {
 		return nil, fmt.Errorf("%w: order_id, restaurant_id, and region are required", ErrInvalidRequest)
+	}
+	if !hasCoords(req.Pickup) || !hasCoords(req.Dropoff) {
+		return nil, fmt.Errorf("%w: pickup and dropoff coordinates are required", ErrInvalidRequest)
 	}
 	if existing, err := s.store.GetDeliveryByOrder(ctx, req.OrderID); err == nil {
 		return existing, nil
@@ -121,32 +136,30 @@ func (s *Service) CreateFromOrder(ctx context.Context, req CreateDeliveryRequest
 	if err != nil {
 		return nil, err
 	}
-	s.applyAssignment(d, courier, StatusOutForDelivery, now)
+	s.applyAssignment(d, courier, StatusAssigned, now)
 
 	env, err := s.assignmentEnvelope(d, "DeliveryAssigned", now)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.CreateDeliveryWithOutbox(ctx, d, env); err != nil {
-		return nil, err
-	}
-	if err := s.markCourierBusy(ctx, courier, now); err != nil {
+	if err := s.store.AssignCreateAtomic(ctx, d, courier.CourierID, env, now); err != nil {
 		return nil, err
 	}
 	return d, nil
 }
 
 // AssignCourier is a manual override: optional courier_id (empty = auto nearest).
-// Sets status to assigned and publishes DeliveryAssigned.
+// Only allowed while status is assigned (no FSM rewind). Releases previous courier.
 func (s *Service) AssignCourier(ctx context.Context, deliveryID string, courierID string) (*Delivery, error) {
 	d, err := s.store.GetDelivery(ctx, deliveryID)
 	if err != nil {
 		return nil, err
 	}
-	if d.Status == StatusDelivered || d.Status == StatusFailed {
-		return nil, fmt.Errorf("%w: delivery already terminal", ErrConflict)
+	if d.Status != StatusAssigned {
+		return nil, fmt.Errorf("%w: reassignment only allowed from assigned status", ErrConflict)
 	}
 
+	prevCourierID := d.CourierID
 	courier, err := s.resolveCourier(ctx, d, courierID)
 	if err != nil {
 		return nil, err
@@ -158,11 +171,39 @@ func (s *Service) AssignCourier(ctx context.Context, deliveryID string, courierI
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.UpdateDeliveryWithOutbox(ctx, d, env); err != nil {
+	if err := s.store.AssignUpdateAtomic(ctx, d, StatusAssigned, courier.CourierID, prevCourierID, env, now); err != nil {
 		return nil, err
 	}
-	if err := s.markCourierBusy(ctx, courier, now); err != nil {
+	return d, nil
+}
+
+// CancelByOrder fails an active delivery for a cancelled order and releases the courier.
+func (s *Service) CancelByOrder(ctx context.Context, orderID string) (*Delivery, error) {
+	d, err := s.store.GetDeliveryByOrder(ctx, orderID)
+	if err != nil {
+		if err == ErrNotFound {
+			return nil, nil
+		}
 		return nil, err
+	}
+	if d.Status == StatusDelivered || d.Status == StatusFailed {
+		return d, nil
+	}
+	from := d.Status
+	now := time.Now().UTC()
+	d.Status = StatusFailed
+	d.UpdatedAt = now
+	env, err := s.assignmentEnvelope(d, TransitionEventType(StatusFailed), now)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.store.UpdateDeliveryWithOutboxIfStatus(ctx, d, env, from); err != nil {
+		return nil, err
+	}
+	if d.CourierID != "" {
+		if err := s.store.ReleaseCourierAvailable(ctx, d.CourierID, now); err != nil {
+			return nil, err
+		}
 	}
 	return d, nil
 }
@@ -198,12 +239,6 @@ func (s *Service) assignmentEnvelope(d *Delivery, eventType string, now time.Tim
 			"eta_seconds": d.ETASeconds,
 		},
 	}, nil
-}
-
-func (s *Service) markCourierBusy(ctx context.Context, courier *Courier, now time.Time) error {
-	courier.Status = CourierBusy
-	courier.UpdatedAt = now
-	return s.store.UpdateCourier(ctx, courier)
 }
 
 func (s *Service) resolveCourier(ctx context.Context, d *Delivery, courierID string) (*Courier, error) {
@@ -252,8 +287,7 @@ func (s *Service) findNearestAvailable(ctx context.Context, d *Delivery) (*Couri
 	return best, nil
 }
 
-// Transition advances delivery FSM and publishes the matching event.
-// Path: assigned → picked_up → out_for_delivery → delivered | failed.
+// Transition advances delivery FSM with status CAS and publishes the matching event.
 func (s *Service) Transition(ctx context.Context, deliveryID, toStatus string) (*Delivery, error) {
 	if err := validateStatus(toStatus); err != nil {
 		return nil, err
@@ -262,8 +296,9 @@ func (s *Service) Transition(ctx context.Context, deliveryID, toStatus string) (
 	if err != nil {
 		return nil, err
 	}
-	if !CanTransition(d.Status, toStatus) {
-		return nil, fmt.Errorf("%w: cannot go from %s to %s", ErrConflict, d.Status, toStatus)
+	from := d.Status
+	if !CanTransition(from, toStatus) {
+		return nil, fmt.Errorf("%w: cannot go from %s to %s", ErrConflict, from, toStatus)
 	}
 	now := time.Now().UTC()
 	d.Status = toStatus
@@ -273,15 +308,13 @@ func (s *Service) Transition(ctx context.Context, deliveryID, toStatus string) (
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.UpdateDeliveryWithOutbox(ctx, d, env); err != nil {
+	if err := s.store.UpdateDeliveryWithOutboxIfStatus(ctx, d, env, from); err != nil {
 		return nil, err
 	}
 
 	if (toStatus == StatusDelivered || toStatus == StatusFailed) && d.CourierID != "" {
-		if c, err := s.store.GetCourier(ctx, d.CourierID); err == nil {
-			c.Status = CourierAvailable
-			c.UpdatedAt = now
-			_ = s.store.UpdateCourier(ctx, c)
+		if err := s.store.ReleaseCourierAvailable(ctx, d.CourierID, now); err != nil {
+			return nil, err
 		}
 	}
 	return d, nil

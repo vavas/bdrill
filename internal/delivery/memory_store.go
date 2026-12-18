@@ -26,9 +26,22 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
+func isActiveStatus(status string) bool {
+	switch status {
+	case StatusAssigned, StatusPickedUp, StatusOutForDelivery:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *MemoryStore) CreateDeliveryWithOutbox(_ context.Context, d *Delivery, env EventEnvelope) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.createDeliveryLocked(d, env)
+}
+
+func (m *MemoryStore) createDeliveryLocked(d *Delivery, env EventEnvelope) error {
 	if _, ok := m.deliveries[d.DeliveryID]; ok {
 		return fmt.Errorf("duplicate delivery_id")
 	}
@@ -41,11 +54,15 @@ func (m *MemoryStore) CreateDeliveryWithOutbox(_ context.Context, d *Delivery, e
 	return nil
 }
 
-func (m *MemoryStore) UpdateDeliveryWithOutbox(_ context.Context, d *Delivery, env EventEnvelope) error {
+func (m *MemoryStore) UpdateDeliveryWithOutboxIfStatus(_ context.Context, d *Delivery, env EventEnvelope, fromStatus string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.deliveries[d.DeliveryID]; !ok {
+	cur, ok := m.deliveries[d.DeliveryID]
+	if !ok {
 		return ErrNotFound
+	}
+	if cur.Status != fromStatus {
+		return ErrConflict
 	}
 	m.deliveries[d.DeliveryID] = cloneDelivery(d)
 	m.appendOutboxLocked(env, d.RestaurantID)
@@ -70,6 +87,17 @@ func (m *MemoryStore) GetDeliveryByOrder(_ context.Context, orderID string) (*De
 		return nil, ErrNotFound
 	}
 	return cloneDelivery(m.deliveries[id]), nil
+}
+
+func (m *MemoryStore) HasActiveDeliveryForCourier(_ context.Context, courierID string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, d := range m.deliveries {
+		if d.CourierID == courierID && isActiveStatus(d.Status) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (m *MemoryStore) CreateCourier(_ context.Context, c *Courier) error {
@@ -118,6 +146,75 @@ func (m *MemoryStore) UpdateCourier(_ context.Context, c *Courier) error {
 	return nil
 }
 
+func (m *MemoryStore) ClaimCourierBusy(_ context.Context, courierID string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.claimBusyLocked(courierID, now)
+}
+
+func (m *MemoryStore) claimBusyLocked(courierID string, now time.Time) error {
+	c, ok := m.couriers[courierID]
+	if !ok {
+		return ErrNotFound
+	}
+	if c.Status != CourierAvailable {
+		return ErrConflict
+	}
+	c.Status = CourierBusy
+	c.UpdatedAt = now
+	return nil
+}
+
+func (m *MemoryStore) ReleaseCourierAvailable(_ context.Context, courierID string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.releaseLocked(courierID, now)
+}
+
+func (m *MemoryStore) releaseLocked(courierID string, now time.Time) error {
+	c, ok := m.couriers[courierID]
+	if !ok {
+		return ErrNotFound
+	}
+	c.Status = CourierAvailable
+	c.UpdatedAt = now
+	return nil
+}
+
+func (m *MemoryStore) AssignCreateAtomic(_ context.Context, d *Delivery, courierID string, env EventEnvelope, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.claimBusyLocked(courierID, now); err != nil {
+		return err
+	}
+	return m.createDeliveryLocked(d, env)
+}
+
+func (m *MemoryStore) AssignUpdateAtomic(_ context.Context, d *Delivery, fromStatus, newCourierID, prevCourierID string, env EventEnvelope, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.deliveries[d.DeliveryID]
+	if !ok {
+		return ErrNotFound
+	}
+	if cur.Status != fromStatus {
+		return ErrConflict
+	}
+	if newCourierID != prevCourierID {
+		if err := m.claimBusyLocked(newCourierID, now); err != nil {
+			return err
+		}
+	}
+	m.deliveries[d.DeliveryID] = cloneDelivery(d)
+	m.appendOutboxLocked(env, d.RestaurantID)
+	if prevCourierID != "" && prevCourierID != newCourierID {
+		if err := m.releaseLocked(prevCourierID, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *MemoryStore) ListUnpublishedOutbox(_ context.Context, limit int) ([]OutboxRow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -147,7 +244,7 @@ func (m *MemoryStore) MarkOutboxPublished(_ context.Context, id int64) error {
 	return ErrNotFound
 }
 
-// OutboxLen returns unpublished+published count for tests.
+// OutboxLen returns outbox size for tests.
 func (m *MemoryStore) OutboxLen() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()

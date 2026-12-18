@@ -33,6 +33,7 @@ var allowedTransitions = map[string]map[string]struct{}{
 	},
 	StatusOutForDelivery: {
 		StatusDelivered: {},
+		StatusCancelled: {}, // DeliveryFailed
 	},
 	StatusDelivered: {},
 	StatusCancelled: {},

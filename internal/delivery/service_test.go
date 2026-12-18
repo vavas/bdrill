@@ -101,8 +101,8 @@ func TestCourierAssignmentNearestInZone(t *testing.T) {
 	if d.CourierID != near.CourierID {
 		t.Fatalf("want nearest %s got %s", near.CourierID, d.CourierID)
 	}
-	if d.Status != StatusOutForDelivery {
-		t.Fatalf("status=%s", d.Status)
+	if d.Status != StatusAssigned {
+		t.Fatalf("status=%s want assigned", d.Status)
 	}
 	if d.ETASeconds <= 0 {
 		t.Fatal("eta should be set")

@@ -24,8 +24,8 @@ func TestCanTransitionCancelFromEarlyStates(t *testing.T) {
 			t.Fatalf("expected cancel from %s", from)
 		}
 	}
-	if CanTransition(StatusOutForDelivery, StatusCancelled) {
-		t.Fatal("cancel after out_for_delivery should be forbidden")
+	if !CanTransition(StatusOutForDelivery, StatusCancelled) {
+		t.Fatal("cancel after out_for_delivery should be allowed (DeliveryFailed)")
 	}
 	if CanTransition(StatusDelivered, StatusCancelled) {
 		t.Fatal("cancel from delivered should be forbidden")

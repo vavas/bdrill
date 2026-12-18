@@ -41,7 +41,10 @@ func main() {
 	}
 
 	svc := delivery.NewService(store)
-	srv := delivery.NewServer(svc)
+	srv := delivery.NewServer(svc, delivery.AuthConfig{
+		JWTSecret: cfg.JWTSecret,
+		OpsAPIKey: cfg.OpsAPIKey,
+	})
 
 	publisher := delivery.NewKafkaPublisher(cfg.KafkaBrokers)
 	defer publisher.Close()
