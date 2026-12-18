@@ -18,7 +18,7 @@ spec:
       containers:
         - name: gateway
           # CI_GATEWAY_IMAGE_LINE
-          image: ghcr.io/vavas/bdrill-gateway:a7dfcfd
+          image: ghcr.io/vavas/bdrill-gateway:e0cfa20
           imagePullPolicy: Always
           ports:
             - name: http

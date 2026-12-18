@@ -19,7 +19,7 @@ spec:
       containers:
         - name: restaurant-service
           # CI_RESTAURANT_IMAGE_LINE
-          image: ghcr.io/vavas/bdrill-restaurant:main
+          image: ghcr.io/vavas/bdrill-restaurant:e0cfa20
           imagePullPolicy: Always
           ports:
             - name: http
