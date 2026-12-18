@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: saas-config
+  namespace: shop
+  labels:
+    app.kubernetes.io/name: saas
+data:
+  JWT_TTL_HOURS: "24"
+  # Exact Host → tenant_id mappings (comma-separated host=tenant).
+  TENANT_HOST_MAP: "shop1.bdrill.local=shop1,shop2.bdrill.local=shop2"
+  # Fallback: <tenant>.bdrill.local → tenant_id=<tenant>
+  TENANT_BASE_DOMAIN: "bdrill.local"

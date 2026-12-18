@@ -1,7 +1,7 @@
 # Учебный CI/CD пайплайн:
-# 1) CI: go test + build
-# 2) Build & push образа в ghcr.io
-# 3) CD: коммит нового image tag в K8s-манифест → Argo CD auto-sync подхватывает изменение
+# 1) CI: go test + build (shop-api, auth, gateway)
+# 2) Build & push образов в ghcr.io (multi-arch)
+# 3) CD: bump image tags в K8s-манифестах → Argo CD auto-sync
 name: CI/CD
 
 on:
@@ -12,7 +12,9 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  IMAGE_SHOP: ${{ github.repository }}
+  IMAGE_AUTH: ${{ github.repository }}-auth
+  IMAGE_GATEWAY: ${{ github.repository }}-gateway
 
 jobs:
   ci:
@@ -37,11 +39,14 @@ jobs:
       - name: Test
         run: go test ./... -count=1
 
-      - name: Build binary
-        run: CGO_ENABLED=0 go build -o bin/shop-api ./cmd/api
+      - name: Build binaries
+        run: |
+          CGO_ENABLED=0 go build -o bin/shop-api ./cmd/api
+          CGO_ENABLED=0 go build -o bin/auth-service ./cmd/auth
+          CGO_ENABLED=0 go build -o bin/gateway ./cmd/gateway
 
   docker:
-    name: Build & Push image
+    name: Build & Push images
     needs: ci
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -49,8 +54,6 @@ jobs:
       contents: read
       packages: write
     outputs:
-      image: ${{ steps.meta.outputs.tags }}
-      digest: ${{ steps.build.outputs.digest }}
       tag: ${{ steps.vars.outputs.tag }}
     steps:
       - name: Checkout
@@ -60,7 +63,6 @@ jobs:
         id: vars
         run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
-      # Buildx before GHCR login so buildkit pull from Docker Hub is not sent GHCR creds.
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -71,27 +73,68 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker metadata
-        id: meta
+      - name: Docker metadata (shop-api)
+        id: meta_shop
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_SHOP }}
           tags: |
             type=raw,value=${{ steps.vars.outputs.tag }}
             type=raw,value=main
 
-      - name: Build and push
-        id: build
+      - name: Docker metadata (auth)
+        id: meta_auth
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_AUTH }}
+          tags: |
+            type=raw,value=${{ steps.vars.outputs.tag }}
+            type=raw,value=main
+
+      - name: Docker metadata (gateway)
+        id: meta_gateway
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_GATEWAY }}
+          tags: |
+            type=raw,value=${{ steps.vars.outputs.tag }}
+            type=raw,value=main
+
+      - name: Build and push shop-api
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: Dockerfile
           push: true
-          # Minikube on Apple Silicon is linux/arm64; GHA runners are amd64.
           platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ steps.meta_shop.outputs.tags }}
+          labels: ${{ steps.meta_shop.outputs.labels }}
+          cache-from: type=gha,scope=shop-api
+          cache-to: type=gha,mode=max,scope=shop-api
+
+      - name: Build and push auth-service
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.auth
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta_auth.outputs.tags }}
+          labels: ${{ steps.meta_auth.outputs.labels }}
+          cache-from: type=gha,scope=auth
+          cache-to: type=gha,mode=max,scope=auth
+
+      - name: Build and push gateway
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.gateway
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta_gateway.outputs.tags }}
+          labels: ${{ steps.meta_gateway.outputs.labels }}
+          cache-from: type=gha,scope=gateway
+          cache-to: type=gha,mode=max,scope=gateway
 
   cd:
     name: Update manifests (GitOps)
@@ -103,23 +146,34 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # Нужен токен с правом push в main (GITHUB_TOKEN достаточно для того же репо)
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Bump image tag in Deployment
+      - name: Bump image tags in Deployments
         env:
-          IMAGE: ${{ env.REGISTRY }}/${{ github.repository }}:${{ needs.docker.outputs.tag }}
+          TAG: ${{ needs.docker.outputs.tag }}
+          REGISTRY: ${{ env.REGISTRY }}
+          OWNER_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          FILE=deploy/k8s/api-deployment.yaml
-          IMAGE_LC=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
-          # Обновляем только строку образа API (маркер CI_IMAGE_LINE выше)
-          awk -v img="$IMAGE_LC" '
-            /CI_IMAGE_LINE/ { print; getline; sub(/image: .*/, "image: " img); print; next }
-            { print }
-          ' "$FILE" > "${FILE}.tmp" && mv "${FILE}.tmp" "$FILE"
-          echo "Updated image to: $IMAGE_LC"
-          grep -n "image:" "$FILE"
+          OWNER_REPO_LC=$(echo "$OWNER_REPO" | tr '[:upper:]' '[:lower:]')
+          TAG_LC=$(echo "$TAG" | tr '[:upper:]' '[:lower:]')
+
+          bump() {
+            local file="$1"
+            local marker="$2"
+            local image="$3"
+            awk -v marker="$marker" -v img="$image" '
+              index($0, marker) { print; getline; sub(/image: .*/, "image: " img); print; next }
+              { print }
+            ' "$file" > "${file}.tmp" && mv "${file}.tmp" "$file"
+            echo "Updated $file → $image"
+          }
+
+          bump deploy/k8s/api-deployment.yaml     "CI_IMAGE_LINE"         "${REGISTRY}/${OWNER_REPO_LC}:${TAG_LC}"
+          bump deploy/k8s/auth-deployment.yaml    "CI_AUTH_IMAGE_LINE"    "${REGISTRY}/${OWNER_REPO_LC}-auth:${TAG_LC}"
+          bump deploy/k8s/gateway-deployment.yaml "CI_GATEWAY_IMAGE_LINE" "${REGISTRY}/${OWNER_REPO_LC}-gateway:${TAG_LC}"
+
+          grep -n "image:" deploy/k8s/api-deployment.yaml deploy/k8s/auth-deployment.yaml deploy/k8s/gateway-deployment.yaml
 
       - name: Commit and push (triggers Argo CD)
         run: |
@@ -132,6 +186,6 @@ jobs:
             exit 0
           fi
 
-          git add deploy/k8s/api-deployment.yaml
-          git commit -m "chore(deploy): bump shop-api image to ${{ needs.docker.outputs.tag }}"
+          git add deploy/k8s/api-deployment.yaml deploy/k8s/auth-deployment.yaml deploy/k8s/gateway-deployment.yaml
+          git commit -m "chore(deploy): bump saas images to ${{ needs.docker.outputs.tag }}"
           git push

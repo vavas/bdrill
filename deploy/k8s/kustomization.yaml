@@ -7,5 +7,8 @@ resources:
   - namespace.yaml
   - configmap.yaml
   - secret.yaml
+  - saas-config.yaml
   - postgres.yaml
   - api-deployment.yaml
+  - auth-deployment.yaml
+  - gateway-deployment.yaml
