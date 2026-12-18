@@ -1,0 +1,311 @@
+package delivery
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Store persists deliveries, couriers, and the transactional outbox.
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+func NewStore(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool}
+}
+
+func (s *Store) EnsureSchema(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, `
+CREATE TABLE IF NOT EXISTS couriers (
+  courier_id     TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  phone          TEXT NOT NULL,
+  status         TEXT NOT NULL,
+  restaurant_id  TEXT NOT NULL,
+  lat            DOUBLE PRECISION NOT NULL,
+  lng            DOUBLE PRECISION NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS couriers_restaurant_status_idx ON couriers (restaurant_id, status);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+  delivery_id    TEXT PRIMARY KEY,
+  order_id       TEXT NOT NULL UNIQUE,
+  tenant_id      TEXT NOT NULL,
+  restaurant_id  TEXT NOT NULL,
+  region         TEXT NOT NULL,
+  courier_id     TEXT,
+  status         TEXT NOT NULL,
+  pickup_json    JSONB NOT NULL,
+  dropoff_json   JSONB NOT NULL,
+  eta_seconds    INT NOT NULL DEFAULT 0,
+  zone_radius_m  DOUBLE PRECISION NOT NULL DEFAULT 15000,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS deliveries_restaurant_id_idx ON deliveries (restaurant_id);
+CREATE INDEX IF NOT EXISTS deliveries_status_idx ON deliveries (status);
+
+CREATE TABLE IF NOT EXISTS delivery_outbox (
+  id             BIGSERIAL PRIMARY KEY,
+  event_id       TEXT NOT NULL UNIQUE,
+  event_type     TEXT NOT NULL,
+  topic          TEXT NOT NULL,
+  partition_key  TEXT NOT NULL,
+  payload_json   JSONB NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  published_at   TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS delivery_outbox_unpublished_idx
+  ON delivery_outbox (id) WHERE published_at IS NULL;
+`)
+	return err
+}
+
+func (s *Store) CreateDeliveryWithOutbox(ctx context.Context, d *Delivery, env EventEnvelope) error {
+	pickupJSON, err := json.Marshal(d.Pickup)
+	if err != nil {
+		return err
+	}
+	dropoffJSON, err := json.Marshal(d.Dropoff)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var courier any
+	if d.CourierID != "" {
+		courier = d.CourierID
+	}
+	_, err = tx.Exec(ctx, `
+INSERT INTO deliveries (
+  delivery_id, order_id, tenant_id, restaurant_id, region, courier_id, status,
+  pickup_json, dropoff_json, eta_seconds, zone_radius_m, created_at, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+		d.DeliveryID, d.OrderID, d.TenantID, d.RestaurantID, d.Region, courier, d.Status,
+		pickupJSON, dropoffJSON, d.ETASeconds, d.ZoneRadiusM, d.CreatedAt, d.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("insert delivery: %w", err)
+	}
+	_, err = tx.Exec(ctx, `
+INSERT INTO delivery_outbox (event_id, event_type, topic, partition_key, payload_json)
+VALUES ($1,$2,$3,$4,$5)`,
+		env.EventID, env.EventType, "delivery.events", d.RestaurantID, payload,
+	)
+	if err != nil {
+		return fmt.Errorf("insert outbox: %w", err)
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) UpdateDeliveryWithOutbox(ctx context.Context, d *Delivery, env EventEnvelope) error {
+	pickupJSON, err := json.Marshal(d.Pickup)
+	if err != nil {
+		return err
+	}
+	dropoffJSON, err := json.Marshal(d.Dropoff)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var courier any
+	if d.CourierID != "" {
+		courier = d.CourierID
+	}
+	tag, err := tx.Exec(ctx, `
+UPDATE deliveries SET
+  courier_id=$2, status=$3, pickup_json=$4, dropoff_json=$5,
+  eta_seconds=$6, zone_radius_m=$7, updated_at=$8
+WHERE delivery_id=$1`,
+		d.DeliveryID, courier, d.Status, pickupJSON, dropoffJSON,
+		d.ETASeconds, d.ZoneRadiusM, d.UpdatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	_, err = tx.Exec(ctx, `
+INSERT INTO delivery_outbox (event_id, event_type, topic, partition_key, payload_json)
+VALUES ($1,$2,$3,$4,$5)`,
+		env.EventID, env.EventType, "delivery.events", d.RestaurantID, payload,
+	)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) GetDelivery(ctx context.Context, deliveryID string) (*Delivery, error) {
+	row := s.pool.QueryRow(ctx, `
+SELECT delivery_id, order_id, tenant_id, restaurant_id, region, COALESCE(courier_id,''),
+       status, pickup_json, dropoff_json, eta_seconds, zone_radius_m, created_at, updated_at
+FROM deliveries WHERE delivery_id=$1`, deliveryID)
+	return scanDelivery(row)
+}
+
+func (s *Store) GetDeliveryByOrder(ctx context.Context, orderID string) (*Delivery, error) {
+	row := s.pool.QueryRow(ctx, `
+SELECT delivery_id, order_id, tenant_id, restaurant_id, region, COALESCE(courier_id,''),
+       status, pickup_json, dropoff_json, eta_seconds, zone_radius_m, created_at, updated_at
+FROM deliveries WHERE order_id=$1`, orderID)
+	return scanDelivery(row)
+}
+
+func (s *Store) CreateCourier(ctx context.Context, c *Courier) error {
+	_, err := s.pool.Exec(ctx, `
+INSERT INTO couriers (courier_id, name, phone, status, restaurant_id, lat, lng, created_at, updated_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		c.CourierID, c.Name, c.Phone, c.Status, c.RestaurantID, c.Lat, c.Lng, c.CreatedAt, c.UpdatedAt,
+	)
+	return err
+}
+
+func (s *Store) GetCourier(ctx context.Context, courierID string) (*Courier, error) {
+	row := s.pool.QueryRow(ctx, `
+SELECT courier_id, name, phone, status, restaurant_id, lat, lng, created_at, updated_at
+FROM couriers WHERE courier_id=$1`, courierID)
+	return scanCourier(row)
+}
+
+func (s *Store) ListCouriers(ctx context.Context, restaurantID, status string) ([]Courier, error) {
+	q := `
+SELECT courier_id, name, phone, status, restaurant_id, lat, lng, created_at, updated_at
+FROM couriers WHERE 1=1`
+	args := make([]any, 0, 2)
+	n := 1
+	if restaurantID != "" {
+		q += fmt.Sprintf(" AND restaurant_id=$%d", n)
+		args = append(args, restaurantID)
+		n++
+	}
+	if status != "" {
+		q += fmt.Sprintf(" AND status=$%d", n)
+		args = append(args, status)
+	}
+	q += " ORDER BY created_at DESC LIMIT 200"
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Courier
+	for rows.Next() {
+		c, err := scanCourier(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateCourier(ctx context.Context, c *Courier) error {
+	tag, err := s.pool.Exec(ctx, `
+UPDATE couriers SET name=$2, phone=$3, status=$4, restaurant_id=$5, lat=$6, lng=$7, updated_at=$8
+WHERE courier_id=$1`,
+		c.CourierID, c.Name, c.Phone, c.Status, c.RestaurantID, c.Lat, c.Lng, c.UpdatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ListUnpublishedOutbox(ctx context.Context, limit int) ([]OutboxRow, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT id, event_id, event_type, topic, partition_key, payload_json, created_at, published_at
+FROM delivery_outbox WHERE published_at IS NULL ORDER BY id ASC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OutboxRow
+	for rows.Next() {
+		var row OutboxRow
+		if err := rows.Scan(&row.ID, &row.EventID, &row.EventType, &row.Topic, &row.PartitionKey,
+			&row.PayloadJSON, &row.CreatedAt, &row.PublishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkOutboxPublished(ctx context.Context, id int64) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE delivery_outbox SET published_at=now() WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+type scannable interface {
+	Scan(dest ...any) error
+}
+
+func scanDelivery(row scannable) (*Delivery, error) {
+	var d Delivery
+	var pickupJSON, dropoffJSON []byte
+	err := row.Scan(
+		&d.DeliveryID, &d.OrderID, &d.TenantID, &d.RestaurantID, &d.Region, &d.CourierID,
+		&d.Status, &pickupJSON, &dropoffJSON, &d.ETASeconds, &d.ZoneRadiusM, &d.CreatedAt, &d.UpdatedAt,
+	)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if err := json.Unmarshal(pickupJSON, &d.Pickup); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(dropoffJSON, &d.Dropoff); err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+func scanCourier(row scannable) (*Courier, error) {
+	var c Courier
+	err := row.Scan(&c.CourierID, &c.Name, &c.Phone, &c.Status, &c.RestaurantID, &c.Lat, &c.Lng, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &c, nil
+}

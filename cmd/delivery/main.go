@@ -9,21 +9,57 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/joho/godotenv"
+
 	"github.com/vavas/bdrill/internal/delivery"
 )
 
 func main() {
-	addr := envOr("HTTP_ADDR", ":8080")
-	srv := delivery.NewServer()
+	_ = godotenv.Load()
+
+	cfg, err := delivery.LoadConfig()
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		log.Fatalf("db: %v", err)
+	}
+	defer pool.Close()
+	if err := pool.Ping(ctx); err != nil {
+		log.Fatalf("db ping: %v", err)
+	}
+
+	store := delivery.NewStore(pool)
+	if err := store.EnsureSchema(ctx); err != nil {
+		log.Fatalf("schema: %v", err)
+	}
+
+	svc := delivery.NewService(store)
+	srv := delivery.NewServer(svc)
+
+	publisher := delivery.NewKafkaPublisher(cfg.KafkaBrokers)
+	defer publisher.Close()
+	relay := delivery.NewOutboxRelay(store, publisher)
+	go relay.Run(ctx)
+
+	consumer := delivery.NewOrderEventConsumer(cfg.KafkaBrokers, "delivery-service", svc)
+	go consumer.Run(ctx)
+	defer consumer.Close()
 
 	server := &http.Server{
-		Addr:              addr,
+		Addr:              cfg.HTTPAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	go func() {
-		log.Printf("delivery-service listening on %s", addr)
+		log.Printf("delivery-service listening on %s", cfg.HTTPAddr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("listen: %v", err)
 		}
@@ -32,17 +68,11 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	cancel()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shutdown: %v", err)
 	}
-}
-
-func envOr(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
 }
