@@ -19,7 +19,7 @@ spec:
       containers:
         - name: delivery-service
           # CI_DELIVERY_IMAGE_LINE
-          image: ghcr.io/vavas/bdrill-delivery:e0cfa20
+          image: ghcr.io/vavas/bdrill-delivery:1b4b50e
           imagePullPolicy: Always
           ports:
             - name: http

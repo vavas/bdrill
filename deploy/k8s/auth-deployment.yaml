@@ -18,7 +18,7 @@ spec:
       containers:
         - name: auth-service
           # CI_AUTH_IMAGE_LINE
-          image: ghcr.io/vavas/bdrill-auth:e0cfa20
+          image: ghcr.io/vavas/bdrill-auth:1b4b50e
           imagePullPolicy: Always
           ports:
             - name: http

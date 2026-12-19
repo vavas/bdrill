@@ -19,7 +19,7 @@ spec:
       containers:
         - name: menu-service
           # CI_MENU_IMAGE_LINE
-          image: ghcr.io/vavas/bdrill-menu:e0cfa20
+          image: ghcr.io/vavas/bdrill-menu:1b4b50e
           imagePullPolicy: Always
           ports:
             - name: http
