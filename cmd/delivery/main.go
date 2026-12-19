@@ -55,6 +55,9 @@ func main() {
 	go consumer.Run(ctx)
 	defer consumer.Close()
 
+	pending := delivery.NewPendingAssigner(svc)
+	go pending.Run(ctx)
+
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           srv.Handler(),

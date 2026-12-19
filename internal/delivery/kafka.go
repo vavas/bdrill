@@ -213,7 +213,38 @@ func (c *OrderEventConsumer) handleOrderCreated(ctx context.Context, env EventEn
 		return fmt.Errorf("%w: OrderCreated missing pickup/dropoff coordinates", ErrInvalidRequest)
 	}
 	_, err := c.svc.CreateFromOrder(ctx, req)
+	if errors.Is(err, ErrNoCourier) {
+		if parkErr := c.svc.ParkPendingAssignment(ctx, req); parkErr != nil {
+			return parkErr
+		}
+		return nil
+	}
 	return err
+}
+
+// PendingAssigner retries parked OrderCreated requests after couriers free up.
+type PendingAssigner struct {
+	svc      *Service
+	interval time.Duration
+}
+
+func NewPendingAssigner(svc *Service) *PendingAssigner {
+	return &PendingAssigner{svc: svc, interval: time.Second}
+}
+
+func (p *PendingAssigner) Run(ctx context.Context) {
+	t := time.NewTicker(p.interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := p.svc.RetryPendingAssignments(ctx); err != nil {
+				log.Printf("delivery pending assign: %v", err)
+			}
+		}
+	}
 }
 
 func fmtInvalidJSON(err error) error {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -70,6 +71,12 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
 );
 CREATE INDEX IF NOT EXISTS delivery_outbox_unpublished_idx
   ON delivery_outbox (id) WHERE published_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS delivery_pending (
+  order_id      TEXT PRIMARY KEY,
+  request_json  JSONB NOT NULL,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 `)
 	return err
 }
@@ -196,28 +203,60 @@ WHERE courier_id=$1 AND status=$4`,
 }
 
 func (s *Store) ReleaseCourierIfIdle(ctx context.Context, courierID string, now time.Time) error {
-	tag, err := s.pool.Exec(ctx, `
-UPDATE couriers SET status=$2, updated_at=$3
-WHERE courier_id=$1
-  AND NOT EXISTS (
-    SELECT 1 FROM deliveries
-    WHERE courier_id=$1 AND status IN ('assigned','picked_up','out_for_delivery')
-  )`,
-		courierID, CourierAvailable, now,
-	)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		var exists bool
-		if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM couriers WHERE courier_id=$1)`, courierID).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return ErrNotFound
-		}
+	defer tx.Rollback(ctx)
+	if err := releaseCourierBusyIfIdle(ctx, tx, courierID, now); err != nil {
+		return err
 	}
-	return nil
+	return tx.Commit(ctx)
+}
+
+type dbTx interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func lockCourier(ctx context.Context, tx dbTx, courierID string) (string, error) {
+	var status string
+	err := tx.QueryRow(ctx, `SELECT status FROM couriers WHERE courier_id=$1 FOR UPDATE`, courierID).Scan(&status)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+	return status, nil
+}
+
+func releaseCourierBusyIfIdle(ctx context.Context, tx dbTx, courierID string, now time.Time) error {
+	status, err := lockCourier(ctx, tx, courierID)
+	if err != nil {
+		if err == ErrNotFound {
+			return nil
+		}
+		return err
+	}
+	if status != CourierBusy {
+		return nil
+	}
+	var n int
+	if err := tx.QueryRow(ctx, `
+SELECT COUNT(*) FROM deliveries
+WHERE courier_id=$1 AND status IN ('assigned','picked_up','out_for_delivery')`, courierID).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err = tx.Exec(ctx, `
+UPDATE couriers SET status=$2, updated_at=$3
+WHERE courier_id=$1 AND status=$4`,
+		courierID, CourierAvailable, now, CourierBusy,
+	)
+	return err
 }
 
 func (s *Store) PatchCourierIfIdle(ctx context.Context, courierID, fromStatus string, next *Courier) error {
@@ -282,6 +321,13 @@ func (s *Store) AssignCreateAtomic(ctx context.Context, d *Delivery, courierID s
 	}
 	defer tx.Rollback(ctx)
 
+	status, err := lockCourier(ctx, tx, courierID)
+	if err != nil {
+		return err
+	}
+	if status != CourierAvailable {
+		return ErrConflict
+	}
 	tag, err := tx.Exec(ctx, `
 UPDATE couriers SET status=$2, updated_at=$3
 WHERE courier_id=$1 AND status=$4`,
@@ -335,6 +381,9 @@ func (s *Store) AssignUpdateAtomic(ctx context.Context, d *Delivery, fromStatus,
 	}
 	defer tx.Rollback(ctx)
 
+	if err := lockCouriersInOrder(ctx, tx, newCourierID, prevCourierID); err != nil {
+		return err
+	}
 	if newCourierID != prevCourierID {
 		tag, err := tx.Exec(ctx, `
 UPDATE couriers SET status=$2, updated_at=$3
@@ -372,16 +421,7 @@ VALUES ($1,$2,$3,$4,$5)`,
 		return err
 	}
 	if prevCourierID != "" && prevCourierID != newCourierID {
-		_, err = tx.Exec(ctx, `
-UPDATE couriers SET status=$2, updated_at=$3
-WHERE courier_id=$1
-  AND NOT EXISTS (
-    SELECT 1 FROM deliveries
-    WHERE courier_id=$1 AND status IN ('assigned','picked_up','out_for_delivery')
-  )`,
-			prevCourierID, CourierAvailable, now,
-		)
-		if err != nil {
+		if err := releaseCourierBusyIfIdle(ctx, tx, prevCourierID, now); err != nil {
 			return err
 		}
 	}
@@ -406,6 +446,12 @@ func (s *Store) TerminateAndRelease(ctx context.Context, d *Delivery, env EventE
 		return err
 	}
 	defer tx.Rollback(ctx)
+
+	if d.CourierID != "" {
+		if _, err := lockCourier(ctx, tx, d.CourierID); err != nil && err != ErrNotFound {
+			return err
+		}
+	}
 
 	var courier any
 	if d.CourierID != "" {
@@ -434,20 +480,30 @@ VALUES ($1,$2,$3,$4,$5)`,
 		return err
 	}
 	if d.CourierID != "" {
-		_, err = tx.Exec(ctx, `
-UPDATE couriers SET status=$2, updated_at=$3
-WHERE courier_id=$1
-  AND NOT EXISTS (
-    SELECT 1 FROM deliveries
-    WHERE courier_id=$1 AND status IN ('assigned','picked_up','out_for_delivery')
-  )`,
-			d.CourierID, CourierAvailable, now,
-		)
-		if err != nil {
+		if err := releaseCourierBusyIfIdle(ctx, tx, d.CourierID, now); err != nil {
 			return err
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+func lockCouriersInOrder(ctx context.Context, tx dbTx, a, b string) error {
+	ids := []string{a}
+	if b != "" && b != a {
+		ids = append(ids, b)
+	}
+	if len(ids) == 2 && ids[1] < ids[0] {
+		ids[0], ids[1] = ids[1], ids[0]
+	}
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, err := lockCourier(ctx, tx, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) GetDelivery(ctx context.Context, deliveryID string) (*Delivery, error) {
@@ -550,6 +606,47 @@ FROM delivery_outbox WHERE published_at IS NULL ORDER BY id ASC LIMIT $1`, limit
 			return nil, err
 		}
 		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertPendingAssignment(ctx context.Context, req CreateDeliveryRequest) error {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+INSERT INTO delivery_pending (order_id, request_json)
+VALUES ($1,$2)
+ON CONFLICT (order_id) DO UPDATE SET request_json=EXCLUDED.request_json`,
+		req.OrderID, raw,
+	)
+	return err
+}
+
+func (s *Store) DeletePendingAssignment(ctx context.Context, orderID string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM delivery_pending WHERE order_id=$1`, orderID)
+	return err
+}
+
+func (s *Store) ListPendingAssignments(ctx context.Context, limit int) ([]CreateDeliveryRequest, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT request_json FROM delivery_pending ORDER BY created_at ASC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CreateDeliveryRequest
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var req CreateDeliveryRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		out = append(out, req)
 	}
 	return out, rows.Err()
 }

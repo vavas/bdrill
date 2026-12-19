@@ -103,6 +103,7 @@ func (s *Service) CreateFromOrder(ctx context.Context, req CreateDeliveryRequest
 		return nil, fmt.Errorf("%w: pickup and dropoff coordinates are required", ErrInvalidRequest)
 	}
 	if existing, err := s.store.GetDeliveryByOrder(ctx, req.OrderID); err == nil {
+		_ = s.store.DeletePendingAssignment(ctx, req.OrderID)
 		return existing, nil
 	} else if err != ErrNotFound {
 		return nil, err
@@ -144,7 +145,31 @@ func (s *Service) CreateFromOrder(ctx context.Context, req CreateDeliveryRequest
 	if err := s.store.AssignCreateAtomic(ctx, d, courier.CourierID, env, now); err != nil {
 		return nil, err
 	}
+	_ = s.store.DeletePendingAssignment(ctx, req.OrderID)
 	return d, nil
+}
+
+// ParkPendingAssignment stores an OrderCreated request until a courier is available.
+func (s *Service) ParkPendingAssignment(ctx context.Context, req CreateDeliveryRequest) error {
+	return s.store.UpsertPendingAssignment(ctx, req)
+}
+
+// RetryPendingAssignments tries parked OrderCreated requests without blocking Kafka.
+func (s *Service) RetryPendingAssignments(ctx context.Context) error {
+	pending, err := s.store.ListPendingAssignments(ctx, 50)
+	if err != nil {
+		return err
+	}
+	for _, req := range pending {
+		if _, err := s.CreateFromOrder(ctx, req); err != nil {
+			if err == ErrNoCourier || err == ErrConflict {
+				continue
+			}
+			return err
+		}
+		_ = s.store.DeletePendingAssignment(ctx, req.OrderID)
+	}
+	return nil
 }
 
 // AssignCourier is a manual override: optional courier_id (empty = auto nearest).
@@ -178,6 +203,7 @@ func (s *Service) AssignCourier(ctx context.Context, deliveryID string, courierI
 
 // CancelByOrder fails an active delivery for a cancelled order and releases the courier.
 func (s *Service) CancelByOrder(ctx context.Context, orderID string) (*Delivery, error) {
+	_ = s.store.DeletePendingAssignment(ctx, orderID)
 	d, err := s.store.GetDeliveryByOrder(ctx, orderID)
 	if err != nil {
 		if err == ErrNotFound {

@@ -39,6 +39,10 @@ type Repository interface {
 
 	ListUnpublishedOutbox(ctx context.Context, limit int) ([]OutboxRow, error)
 	MarkOutboxPublished(ctx context.Context, id int64) error
+
+	UpsertPendingAssignment(ctx context.Context, req CreateDeliveryRequest) error
+	DeletePendingAssignment(ctx context.Context, orderID string) error
+	ListPendingAssignments(ctx context.Context, limit int) ([]CreateDeliveryRequest, error)
 }
 
 var _ Repository = (*Store)(nil)

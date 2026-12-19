@@ -14,6 +14,7 @@ type MemoryStore struct {
 	deliveries map[string]*Delivery
 	byOrder    map[string]string
 	couriers   map[string]*Courier
+	pending    map[string]CreateDeliveryRequest
 	outbox     []OutboxRow
 	nextID     int64
 }
@@ -23,6 +24,7 @@ func NewMemoryStore() *MemoryStore {
 		deliveries: make(map[string]*Delivery),
 		byOrder:    make(map[string]string),
 		couriers:   make(map[string]*Courier),
+		pending:    make(map[string]CreateDeliveryRequest),
 	}
 }
 
@@ -183,6 +185,9 @@ func (m *MemoryStore) releaseIfIdleLocked(courierID string, now time.Time) error
 	if !ok {
 		return ErrNotFound
 	}
+	if c.Status != CourierBusy {
+		return nil
+	}
 	if m.hasActiveLocked(courierID) {
 		return nil
 	}
@@ -273,6 +278,33 @@ func (m *MemoryStore) ListUnpublishedOutbox(_ context.Context, limit int) ([]Out
 			continue
 		}
 		out = append(out, row)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) UpsertPendingAssignment(_ context.Context, req CreateDeliveryRequest) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pending[req.OrderID] = req
+	return nil
+}
+
+func (m *MemoryStore) DeletePendingAssignment(_ context.Context, orderID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.pending, orderID)
+	return nil
+}
+
+func (m *MemoryStore) ListPendingAssignments(_ context.Context, limit int) ([]CreateDeliveryRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]CreateDeliveryRequest, 0, len(m.pending))
+	for _, req := range m.pending {
+		out = append(out, req)
 		if len(out) >= limit {
 			break
 		}
