@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -15,8 +16,11 @@ type MemoryStore struct {
 	byOrder    map[string]string
 	couriers   map[string]*Courier
 	pending    map[string]CreateDeliveryRequest
+	pendingSeq map[string]int64
+	cancelled  map[string]struct{}
 	outbox     []OutboxRow
 	nextID     int64
+	nextPend   int64
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -25,6 +29,8 @@ func NewMemoryStore() *MemoryStore {
 		byOrder:    make(map[string]string),
 		couriers:   make(map[string]*Courier),
 		pending:    make(map[string]CreateDeliveryRequest),
+		pendingSeq: make(map[string]int64),
+		cancelled:  make(map[string]struct{}),
 	}
 }
 
@@ -288,6 +294,10 @@ func (m *MemoryStore) ListUnpublishedOutbox(_ context.Context, limit int) ([]Out
 func (m *MemoryStore) UpsertPendingAssignment(_ context.Context, req CreateDeliveryRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.pendingSeq[req.OrderID]; !ok {
+		m.nextPend++
+		m.pendingSeq[req.OrderID] = m.nextPend
+	}
 	m.pending[req.OrderID] = req
 	return nil
 }
@@ -296,20 +306,44 @@ func (m *MemoryStore) DeletePendingAssignment(_ context.Context, orderID string)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.pending, orderID)
+	delete(m.pendingSeq, orderID)
 	return nil
 }
 
 func (m *MemoryStore) ListPendingAssignments(_ context.Context, limit int) ([]CreateDeliveryRequest, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]CreateDeliveryRequest, 0, len(m.pending))
-	for _, req := range m.pending {
-		out = append(out, req)
-		if len(out) >= limit {
+	type item struct {
+		seq int64
+		req CreateDeliveryRequest
+	}
+	items := make([]item, 0, len(m.pending))
+	for id, req := range m.pending {
+		items = append(items, item{seq: m.pendingSeq[id], req: req})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].seq < items[j].seq })
+	out := make([]CreateDeliveryRequest, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.req)
+		if limit > 0 && len(out) >= limit {
 			break
 		}
 	}
 	return out, nil
+}
+
+func (m *MemoryStore) MarkOrderCancelled(_ context.Context, orderID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cancelled[orderID] = struct{}{}
+	return nil
+}
+
+func (m *MemoryStore) IsOrderCancelled(_ context.Context, orderID string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.cancelled[orderID]
+	return ok, nil
 }
 
 func (m *MemoryStore) MarkOutboxPublished(_ context.Context, id int64) error {

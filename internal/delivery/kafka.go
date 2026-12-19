@@ -150,7 +150,7 @@ func (c *OrderEventConsumer) Run(ctx context.Context) {
 }
 
 func permanentKafkaError(err error) bool {
-	return err == nil || errors.Is(err, ErrInvalidRequest)
+	return err == nil || errors.Is(err, ErrInvalidRequest) || errors.Is(err, ErrOrderCancelled)
 }
 
 func sleepBackoff(ctx context.Context, d time.Duration) bool {
@@ -217,6 +217,9 @@ func (c *OrderEventConsumer) handleOrderCreated(ctx context.Context, env EventEn
 		if parkErr := c.svc.ParkPendingAssignment(ctx, req); parkErr != nil {
 			return parkErr
 		}
+		return nil
+	}
+	if errors.Is(err, ErrOrderCancelled) {
 		return nil
 	}
 	return err

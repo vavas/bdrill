@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -152,6 +153,128 @@ func TestCancelPendingAssignment(t *testing.T) {
 	}
 }
 
+func TestCancelledParkedOrderIsNotAssignedOnRetry(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := NewService(store)
+	req := CreateDeliveryRequest{
+		OrderID: "ord_cancel_race", TenantID: "brand-acme", RestaurantID: testRST, Region: "eu",
+		Pickup: AddressPoint{Lat: 52.52, Lng: 13.405}, Dropoff: AddressPoint{Lat: 52.53, Lng: 13.41},
+	}
+	if err := svc.ParkPendingAssignment(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := store.ListPendingAssignments(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CancelByOrder(ctx, req.OrderID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.CreateCourier(ctx, CreateCourierRequest{
+		TenantID: "brand-acme", Name: "C", Phone: "+1", RestaurantID: testRST, Lat: 52.5201, Lng: 13.4051,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateFromOrder(ctx, stale[0]); !errors.Is(err, ErrOrderCancelled) {
+		t.Fatalf("stale retry want cancelled got %v", err)
+	}
+	if err := svc.RetryPendingAssignments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetDeliveryByOrder(ctx, req.OrderID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cancelled order was assigned: %v", err)
+	}
+}
+
+func TestRetryPendingAssignmentsSkipsBlockedBatch(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := NewService(store)
+	const blockedRST = "rst_eu_01BX5ZZKBKACTAV9WEVGEMMVRZ"
+	for i := 0; i < 50; i++ {
+		req := CreateDeliveryRequest{
+			OrderID: fmt.Sprintf("ord_blocked_%02d", i), TenantID: "brand-acme", RestaurantID: blockedRST, Region: "eu",
+			Pickup: AddressPoint{Lat: 52.52, Lng: 13.405}, Dropoff: AddressPoint{Lat: 52.53, Lng: 13.41},
+		}
+		if err := svc.ParkPendingAssignment(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ready := CreateDeliveryRequest{
+		OrderID: "ord_ready_51", TenantID: "brand-acme", RestaurantID: testRST, Region: "eu",
+		Pickup: AddressPoint{Lat: 52.52, Lng: 13.405}, Dropoff: AddressPoint{Lat: 52.53, Lng: 13.41},
+	}
+	if err := svc.ParkPendingAssignment(ctx, ready); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateCourier(ctx, CreateCourierRequest{
+		TenantID: "brand-acme", Name: "C", Phone: "+1", RestaurantID: testRST, Lat: 52.5201, Lng: 13.4051,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RetryPendingAssignments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d, err := store.GetDeliveryByOrder(ctx, ready.OrderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Status != StatusAssigned {
+		t.Fatalf("status=%s", d.Status)
+	}
+	pending, err := store.ListPendingAssignments(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 50 {
+		t.Fatalf("blocked pending=%d", len(pending))
+	}
+}
+
+type failDeleteStore struct {
+	*MemoryStore
+	err error
+}
+
+func (f *failDeleteStore) DeletePendingAssignment(ctx context.Context, orderID string) error {
+	if f.err != nil {
+		return f.err
+	}
+	return f.MemoryStore.DeletePendingAssignment(ctx, orderID)
+}
+
+func TestCancelByOrderSurfacesPendingDeleteFailure(t *testing.T) {
+	ctx := context.Background()
+	inner := NewMemoryStore()
+	store := &failDeleteStore{MemoryStore: inner, err: errors.New("delete pending failed")}
+	svc := NewService(store)
+	req := CreateDeliveryRequest{
+		OrderID: "ord_cancel_delete", TenantID: "brand-acme", RestaurantID: testRST, Region: "eu",
+		Pickup: AddressPoint{Lat: 52.52, Lng: 13.405}, Dropoff: AddressPoint{Lat: 52.53, Lng: 13.41},
+	}
+	if err := svc.ParkPendingAssignment(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CancelByOrder(ctx, req.OrderID); err == nil {
+		t.Fatal("expected pending delete failure")
+	}
+	_, err := svc.CreateCourier(ctx, CreateCourierRequest{
+		TenantID: "brand-acme", Name: "C", Phone: "+1", RestaurantID: testRST, Lat: 52.5201, Lng: 13.4051,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.err = nil
+	if err := svc.RetryPendingAssignments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inner.GetDeliveryByOrder(ctx, req.OrderID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cancelled order assigned after delete failure: %v", err)
+	}
+}
+
 func TestHealDoesNotReactivateOfflineCourier(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()
@@ -231,6 +354,9 @@ func TestCommitPolicyTransientVsPermanent(t *testing.T) {
 	}
 	if !permanentKafkaError(ErrInvalidRequest) {
 		t.Fatal("invalid request should commit")
+	}
+	if !permanentKafkaError(ErrOrderCancelled) {
+		t.Fatal("cancelled order should commit")
 	}
 	if permanentKafkaError(ErrNoCourier) {
 		t.Fatal("ErrNoCourier is parked by the handler, not treated as a poison pill")

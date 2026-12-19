@@ -77,6 +77,11 @@ CREATE TABLE IF NOT EXISTS delivery_pending (
   request_json  JSONB NOT NULL,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS delivery_cancelled (
+  order_id      TEXT PRIMARY KEY,
+  cancelled_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 `)
 	return err
 }
@@ -630,8 +635,16 @@ func (s *Store) DeletePendingAssignment(ctx context.Context, orderID string) err
 }
 
 func (s *Store) ListPendingAssignments(ctx context.Context, limit int) ([]CreateDeliveryRequest, error) {
-	rows, err := s.pool.Query(ctx, `
-SELECT request_json FROM delivery_pending ORDER BY created_at ASC LIMIT $1`, limit)
+	q := `SELECT request_json FROM delivery_pending ORDER BY created_at ASC`
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if limit > 0 {
+		rows, err = s.pool.Query(ctx, q+` LIMIT $1`, limit)
+	} else {
+		rows, err = s.pool.Query(ctx, q)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -649,6 +662,22 @@ SELECT request_json FROM delivery_pending ORDER BY created_at ASC LIMIT $1`, lim
 		out = append(out, req)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) MarkOrderCancelled(ctx context.Context, orderID string) error {
+	_, err := s.pool.Exec(ctx, `
+INSERT INTO delivery_cancelled (order_id) VALUES ($1)
+ON CONFLICT (order_id) DO NOTHING`, orderID)
+	return err
+}
+
+func (s *Store) IsOrderCancelled(ctx context.Context, orderID string) (bool, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM delivery_cancelled WHERE order_id=$1`, orderID).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 func (s *Store) MarkOutboxPublished(ctx context.Context, id int64) error {

@@ -108,6 +108,14 @@ func (s *Service) CreateFromOrder(ctx context.Context, req CreateDeliveryRequest
 	} else if err != ErrNotFound {
 		return nil, err
 	}
+	cancelled, err := s.store.IsOrderCancelled(ctx, req.OrderID)
+	if err != nil {
+		return nil, err
+	}
+	if cancelled {
+		_ = s.store.DeletePendingAssignment(ctx, req.OrderID)
+		return nil, ErrOrderCancelled
+	}
 
 	zone := req.ZoneRadiusM
 	if zone <= 0 {
@@ -145,24 +153,41 @@ func (s *Service) CreateFromOrder(ctx context.Context, req CreateDeliveryRequest
 	if err := s.store.AssignCreateAtomic(ctx, d, courier.CourierID, env, now); err != nil {
 		return nil, err
 	}
+	cancelled, err = s.store.IsOrderCancelled(ctx, req.OrderID)
+	if err != nil {
+		return nil, err
+	}
+	if cancelled {
+		if _, cancelErr := s.CancelByOrder(ctx, req.OrderID); cancelErr != nil {
+			return nil, cancelErr
+		}
+		return nil, ErrOrderCancelled
+	}
 	_ = s.store.DeletePendingAssignment(ctx, req.OrderID)
 	return d, nil
 }
 
 // ParkPendingAssignment stores an OrderCreated request until a courier is available.
 func (s *Service) ParkPendingAssignment(ctx context.Context, req CreateDeliveryRequest) error {
+	cancelled, err := s.store.IsOrderCancelled(ctx, req.OrderID)
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		return nil
+	}
 	return s.store.UpsertPendingAssignment(ctx, req)
 }
 
-// RetryPendingAssignments tries parked OrderCreated requests without blocking Kafka.
+// RetryPendingAssignments tries every parked OrderCreated request without blocking Kafka.
 func (s *Service) RetryPendingAssignments(ctx context.Context) error {
-	pending, err := s.store.ListPendingAssignments(ctx, 50)
+	pending, err := s.store.ListPendingAssignments(ctx, 0)
 	if err != nil {
 		return err
 	}
 	for _, req := range pending {
 		if _, err := s.CreateFromOrder(ctx, req); err != nil {
-			if err == ErrNoCourier || err == ErrConflict {
+			if err == ErrNoCourier || err == ErrConflict || err == ErrOrderCancelled {
 				continue
 			}
 			return err
@@ -203,7 +228,12 @@ func (s *Service) AssignCourier(ctx context.Context, deliveryID string, courierI
 
 // CancelByOrder fails an active delivery for a cancelled order and releases the courier.
 func (s *Service) CancelByOrder(ctx context.Context, orderID string) (*Delivery, error) {
-	_ = s.store.DeletePendingAssignment(ctx, orderID)
+	if err := s.store.MarkOrderCancelled(ctx, orderID); err != nil {
+		return nil, err
+	}
+	if err := s.store.DeletePendingAssignment(ctx, orderID); err != nil {
+		return nil, err
+	}
 	d, err := s.store.GetDeliveryByOrder(ctx, orderID)
 	if err != nil {
 		if err == ErrNotFound {

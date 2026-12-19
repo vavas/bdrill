@@ -11,6 +11,7 @@ var (
 	ErrConflict       = errors.New("invalid status transition")
 	ErrInvalidRequest = errors.New("invalid request")
 	ErrNoCourier      = errors.New("no available courier in zone")
+	ErrOrderCancelled = errors.New("order cancelled")
 )
 
 // Repository persists deliveries, couriers, and outbox rows.
@@ -42,7 +43,11 @@ type Repository interface {
 
 	UpsertPendingAssignment(ctx context.Context, req CreateDeliveryRequest) error
 	DeletePendingAssignment(ctx context.Context, orderID string) error
+	// ListPendingAssignments returns parked orders oldest-first. limit<=0 returns every row.
 	ListPendingAssignments(ctx context.Context, limit int) ([]CreateDeliveryRequest, error)
+
+	MarkOrderCancelled(ctx context.Context, orderID string) error
+	IsOrderCancelled(ctx context.Context, orderID string) (bool, error)
 }
 
 var _ Repository = (*Store)(nil)
