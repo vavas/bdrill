@@ -188,6 +188,63 @@ func TestCancelledParkedOrderIsNotAssignedOnRetry(t *testing.T) {
 	}
 }
 
+func TestRetryRejectsCancelledActiveDelivery(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := NewService(store)
+	courier, err := svc.CreateCourier(ctx, CreateCourierRequest{
+		TenantID: "brand-acme", Name: "C", Phone: "+1", RestaurantID: testRST, Lat: 52.5201, Lng: 13.4051,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := CreateDeliveryRequest{
+		OrderID: "ord_cancel_active", TenantID: "brand-acme", RestaurantID: testRST, Region: "eu",
+		Pickup: AddressPoint{Lat: 52.52, Lng: 13.405}, Dropoff: AddressPoint{Lat: 52.53, Lng: 13.41},
+	}
+	d, err := svc.CreateFromOrder(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Status != StatusAssigned {
+		t.Fatalf("status=%s", d.Status)
+	}
+	// Assignment committed, then the order was cancelled, but compensation never ran.
+	if err := store.MarkOrderCancelled(ctx, req.OrderID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPendingAssignment(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateFromOrder(ctx, req); !errors.Is(err, ErrOrderCancelled) {
+		t.Fatalf("retry want cancelled got %v", err)
+	}
+	got, err := store.GetDeliveryByOrder(ctx, req.OrderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusFailed {
+		t.Fatalf("cancelled active delivery stayed %s", got.Status)
+	}
+	freed, err := store.GetCourier(ctx, courier.CourierID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if freed.Status != CourierAvailable {
+		t.Fatalf("courier=%s", freed.Status)
+	}
+	if err := svc.RetryPendingAssignments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	again, err := store.GetDelivery(ctx, d.DeliveryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Status != StatusFailed {
+		t.Fatalf("retry reactivated delivery: %s", again.Status)
+	}
+}
+
 func TestRetryPendingAssignmentsSkipsBlockedBatch(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()

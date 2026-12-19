@@ -103,8 +103,7 @@ func (s *Service) CreateFromOrder(ctx context.Context, req CreateDeliveryRequest
 		return nil, fmt.Errorf("%w: pickup and dropoff coordinates are required", ErrInvalidRequest)
 	}
 	if existing, err := s.store.GetDeliveryByOrder(ctx, req.OrderID); err == nil {
-		_ = s.store.DeletePendingAssignment(ctx, req.OrderID)
-		return existing, nil
+		return s.acceptExistingDelivery(ctx, req.OrderID, existing)
 	} else if err != ErrNotFound {
 		return nil, err
 	}
@@ -165,6 +164,27 @@ func (s *Service) CreateFromOrder(ctx context.Context, req CreateDeliveryRequest
 	}
 	_ = s.store.DeletePendingAssignment(ctx, req.OrderID)
 	return d, nil
+}
+
+// acceptExistingDelivery returns an already-created delivery, unless the order
+// was cancelled after assignment committed and before compensation ran.
+func (s *Service) acceptExistingDelivery(ctx context.Context, orderID string, existing *Delivery) (*Delivery, error) {
+	cancelled, err := s.store.IsOrderCancelled(ctx, orderID)
+	if err != nil {
+		return nil, err
+	}
+	if cancelled {
+		if existing.Status != StatusDelivered && existing.Status != StatusFailed {
+			if _, err := s.CancelByOrder(ctx, orderID); err != nil {
+				return nil, err
+			}
+		} else {
+			_ = s.store.DeletePendingAssignment(ctx, orderID)
+		}
+		return nil, ErrOrderCancelled
+	}
+	_ = s.store.DeletePendingAssignment(ctx, orderID)
+	return existing, nil
 }
 
 // ParkPendingAssignment stores an OrderCreated request until a courier is available.
