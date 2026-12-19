@@ -20,6 +20,7 @@ RUN apk add --no-cache ca-certificates wget \
 
 WORKDIR /app
 COPY --from=builder /out/delivery-service /app/delivery-service
+COPY migrations/delivery /app/migrations/delivery
 
 USER appuser
 EXPOSE 8080

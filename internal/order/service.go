@@ -46,6 +46,14 @@ func (s *Service) Create(ctx context.Context, idemKey, tenantID, userID string, 
 	if req.Fulfillment != "delivery" && req.Fulfillment != "pickup" {
 		return nil, fmt.Errorf("%w: fulfillment must be delivery or pickup", ErrInvalidRequest)
 	}
+	if req.Fulfillment == "delivery" {
+		if req.Pickup == nil || (req.Pickup.Lat == 0 && req.Pickup.Lng == 0) {
+			return nil, fmt.Errorf("%w: pickup coordinates required for delivery", ErrInvalidRequest)
+		}
+		if req.Dropoff == nil || (req.Dropoff.Lat == 0 && req.Dropoff.Lng == 0) {
+			return nil, fmt.Errorf("%w: dropoff coordinates required for delivery", ErrInvalidRequest)
+		}
+	}
 	currency := req.Currency
 	if currency == "" {
 		currency = "EUR"
@@ -80,6 +88,7 @@ func (s *Service) Create(ctx context.Context, idemKey, tenantID, userID string, 
 		Total:        quote.Total,
 		Items:        items,
 		Dropoff:      req.Dropoff,
+		Pickup:       req.Pickup,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
@@ -103,6 +112,8 @@ func (s *Service) Create(ctx context.Context, idemKey, tenantID, userID string, 
 			"total":       quote.Total,
 			"currency":    quote.Currency,
 			"fulfillment": req.Fulfillment,
+			"dropoff":     req.Dropoff,
+			"pickup":      req.Pickup,
 		},
 	}
 

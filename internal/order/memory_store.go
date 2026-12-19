@@ -97,6 +97,35 @@ func (m *MemoryStore) Transition(_ context.Context, orderID, toStatus string, en
 	return &cp, nil
 }
 
+func (m *MemoryStore) CancelFromDeliveryFailure(_ context.Context, orderID string, env EventEnvelope) (*Order, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	o, ok := m.orders[orderID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if o.Status == StatusCancelled || o.Status == StatusDelivered {
+		cp := *o
+		return &cp, nil
+	}
+	if !CanFailFromDelivery(o.Status) && !CanTransition(o.Status, StatusCancelled) {
+		return nil, fmt.Errorf("%w: %s → %s", ErrConflict, o.Status, StatusCancelled)
+	}
+	o.Status = StatusCancelled
+	o.UpdatedAt = time.Now().UTC()
+	m.nextID++
+	m.outbox = append(m.outbox, OutboxRow{
+		ID:           m.nextID,
+		EventID:      env.EventID,
+		EventType:    env.EventType,
+		Topic:        "orders.events",
+		PartitionKey: o.RestaurantID,
+		CreatedAt:    time.Now().UTC(),
+	})
+	cp := *o
+	return &cp, nil
+}
+
 func (m *MemoryStore) OutboxLen() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
