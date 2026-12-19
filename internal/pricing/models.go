@@ -48,16 +48,16 @@ type RegionalOverride struct {
 
 // Promotion is a time-bounded promotional price or percent discount.
 type Promotion struct {
-	PromoID        string     `json:"promo_id"`
-	RestaurantID   string     `json:"restaurant_id"`
-	ItemID         string     `json:"item_id"`
-	Region         string     `json:"region,omitempty"` // empty = all regions
-	PromoAmount    string     `json:"promo_amount,omitempty"`
+	PromoID         string    `json:"promo_id"`
+	RestaurantID    string    `json:"restaurant_id"`
+	ItemID          string    `json:"item_id"`
+	Region          string    `json:"region,omitempty"` // empty = all regions
+	PromoAmount     string    `json:"promo_amount,omitempty"`
 	DiscountPercent string    `json:"discount_percent,omitempty"`
-	StartsAt       time.Time  `json:"starts_at"`
-	EndsAt         time.Time  `json:"ends_at"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	StartsAt        time.Time `json:"starts_at"`
+	EndsAt          time.Time `json:"ends_at"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // SetPriceRequest is POST /prices body.
@@ -88,19 +88,43 @@ type SetOverrideRequest struct {
 	Currency     string `json:"currency,omitempty"`
 }
 
+// QuoteItem is one basket line for POST /quotes.
+type QuoteItem struct {
+	MenuItemID string `json:"menu_item_id"`
+	Quantity   int    `json:"quantity"`
+}
+
+// QuoteRequest is POST /quotes body (order-service contract).
+type QuoteRequest struct {
+	RestaurantID string      `json:"restaurant_id"`
+	Region       string      `json:"region"`
+	Currency     string      `json:"currency,omitempty"`
+	Fulfillment  string      `json:"fulfillment,omitempty"`
+	Items        []QuoteItem `json:"items"`
+}
+
+// Quote is the pricing response used by order-service.
+type Quote struct {
+	Subtotal    string `json:"subtotal"`
+	Tax         string `json:"tax"`
+	DeliveryFee string `json:"delivery_fee"`
+	Total       string `json:"total"`
+	Currency    string `json:"currency"`
+}
+
 // CalculatedPrice is GET /prices/calculate response.
 type CalculatedPrice struct {
-	RestaurantID    string `json:"restaurant_id"`
-	ItemID          string `json:"item_id"`
-	Region          string `json:"region"`
-	BaseAmount      string `json:"base_amount"`
-	Multiplier      string `json:"multiplier"`
-	RegionalAmount  string `json:"regional_amount"`
-	PromoID         string `json:"promo_id,omitempty"`
-	PromoApplied    bool   `json:"promo_applied"`
-	FinalAmount     string `json:"final_amount"`
-	Currency        string `json:"currency"`
-	PriceID         string `json:"price_id"`
+	RestaurantID   string `json:"restaurant_id"`
+	ItemID         string `json:"item_id"`
+	Region         string `json:"region"`
+	BaseAmount     string `json:"base_amount"`
+	Multiplier     string `json:"multiplier"`
+	RegionalAmount string `json:"regional_amount"`
+	PromoID        string `json:"promo_id,omitempty"`
+	PromoApplied   bool   `json:"promo_applied"`
+	FinalAmount    string `json:"final_amount"`
+	Currency       string `json:"currency"`
+	PriceID        string `json:"price_id"`
 }
 
 // EventEnvelope is Kafka JSON (snake_case).

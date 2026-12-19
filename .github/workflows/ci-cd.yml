@@ -1,5 +1,5 @@
 # Учебный CI/CD пайплайн:
-# 1) CI: go test + build (gateway, auth, restaurant, order, delivery, menu)
+# 1) CI: go test + build (gateway, auth, restaurant, order, delivery, menu, pricing)
 # 2) Build & push образов в ghcr.io (multi-arch)
 # 3) CD: bump image tags в K8s-манифестах → Argo CD auto-sync
 name: CI/CD
@@ -18,6 +18,7 @@ env:
   IMAGE_ORDER: ${{ github.repository }}-order
   IMAGE_DELIVERY: ${{ github.repository }}-delivery
   IMAGE_MENU: ${{ github.repository }}-menu
+  IMAGE_PRICING: ${{ github.repository }}-pricing
 
 jobs:
   ci:
@@ -50,6 +51,7 @@ jobs:
           CGO_ENABLED=0 go build -o bin/order-service ./cmd/order
           CGO_ENABLED=0 go build -o bin/delivery-service ./cmd/delivery
           CGO_ENABLED=0 go build -o bin/menu-service ./cmd/menu
+          CGO_ENABLED=0 go build -o bin/pricing-service ./cmd/pricing
 
   docker:
     name: Build & Push images
@@ -133,6 +135,15 @@ jobs:
             type=raw,value=${{ steps.vars.outputs.tag }}
             type=raw,value=main
 
+      - name: Docker metadata (pricing)
+        id: meta_pricing
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PRICING }}
+          tags: |
+            type=raw,value=${{ steps.vars.outputs.tag }}
+            type=raw,value=main
+
       - name: Build and push auth-service
         uses: docker/build-push-action@v6
         with:
@@ -205,6 +216,18 @@ jobs:
           cache-from: type=gha,scope=menu
           cache-to: type=gha,mode=max,scope=menu
 
+      - name: Build and push pricing-service
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.pricing
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta_pricing.outputs.tags }}
+          labels: ${{ steps.meta_pricing.outputs.labels }}
+          cache-from: type=gha,scope=pricing
+          cache-to: type=gha,mode=max,scope=pricing
+
   cd:
     name: Update manifests (GitOps)
     needs: docker
@@ -244,6 +267,7 @@ jobs:
           bump deploy/k8s/order-deployment.yaml      "CI_ORDER_IMAGE_LINE"      "${REGISTRY}/${OWNER_REPO_LC}-order:${TAG_LC}"
           bump deploy/k8s/delivery-deployment.yaml   "CI_DELIVERY_IMAGE_LINE"   "${REGISTRY}/${OWNER_REPO_LC}-delivery:${TAG_LC}"
           bump deploy/k8s/menu-deployment.yaml       "CI_MENU_IMAGE_LINE"       "${REGISTRY}/${OWNER_REPO_LC}-menu:${TAG_LC}"
+          bump deploy/k8s/pricing-deployment.yaml    "CI_PRICING_IMAGE_LINE"    "${REGISTRY}/${OWNER_REPO_LC}-pricing:${TAG_LC}"
 
           grep -n "image:" deploy/k8s/*-deployment.yaml
 
@@ -263,6 +287,7 @@ jobs:
                   deploy/k8s/restaurant-deployment.yaml \
                   deploy/k8s/order-deployment.yaml \
                   deploy/k8s/delivery-deployment.yaml \
-                  deploy/k8s/menu-deployment.yaml
+                  deploy/k8s/menu-deployment.yaml \
+                  deploy/k8s/pricing-deployment.yaml
           git commit -m "chore(deploy): bump food saas images to ${{ needs.docker.outputs.tag }}"
           git push

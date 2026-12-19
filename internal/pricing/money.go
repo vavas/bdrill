@@ -26,6 +26,10 @@ func formatAmount(v float64) string {
 	return strconv.FormatFloat(math.Round(v*100)/100, 'f', 2, 64)
 }
 
+func formatMultiplier(v float64) string {
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
 func normalizeRegion(region string) (string, error) {
 	r := strings.ToLower(strings.TrimSpace(region))
 	switch r {

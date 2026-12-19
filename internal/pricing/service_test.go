@@ -174,3 +174,94 @@ func TestLookupActivePrice(t *testing.T) {
 		t.Fatalf("get=%v err=%v", byID, err)
 	}
 }
+
+func TestPromoDoesNotRaisePrice(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(NewMemoryStore())
+	_, err := svc.SetPrice(ctx, SetPriceRequest{
+		RestaurantID: testRST, ItemID: testItem, BaseAmount: "10.00", Currency: "EUR",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	_, err = svc.CreatePromotion(ctx, CreatePromoRequest{
+		RestaurantID: testRST, ItemID: testItem, Region: RegionEU,
+		PromoAmount: "25.00",
+		StartsAt:    now.Add(-time.Hour).Format(time.RFC3339),
+		EndsAt:      now.Add(time.Hour).Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calc, err := svc.Calculate(ctx, testRST, testItem, RegionEU, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calc.PromoApplied || calc.FinalAmount != "10.00" {
+		t.Fatalf("raising promo should be ignored: %+v", calc)
+	}
+}
+
+func TestMultiplierKeepsPrecision(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := NewService(store)
+	_, err := svc.SetPrice(ctx, SetPriceRequest{
+		RestaurantID: testRST, ItemID: testItem, BaseAmount: "10.00",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := svc.SetRegionalOverride(ctx, SetOverrideRequest{
+		RestaurantID: testRST, Region: RegionEU, Multiplier: "1.125", Currency: "EUR",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Multiplier != "1.125" {
+		t.Fatalf("stored multiplier=%s", o.Multiplier)
+	}
+	calc, err := svc.Calculate(ctx, testRST, testItem, RegionEU, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calc.FinalAmount != "11.25" {
+		t.Fatalf("calc=%+v", calc)
+	}
+}
+
+func TestRejectsItemFromOtherRestaurant(t *testing.T) {
+	svc := NewService(NewMemoryStore())
+	otherRST := "rst_eu_01BX5ZZKBKACTAV9WEVGEMMVRZ"
+	_, err := svc.SetPrice(context.Background(), SetPriceRequest{
+		RestaurantID: otherRST, ItemID: testItem, BaseAmount: "10.00",
+	})
+	if err == nil {
+		t.Fatal("expected ownership error")
+	}
+}
+
+func TestQuoteBasket(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(NewMemoryStore())
+	_, err := svc.SetPrice(ctx, SetPriceRequest{
+		RestaurantID: testRST, ItemID: testItem, BaseAmount: "10.00", Currency: "EUR",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := svc.Quote(ctx, QuoteRequest{
+		RestaurantID: testRST,
+		Region:       RegionEU,
+		Currency:     "EUR",
+		Fulfillment:  "delivery",
+		Items:        []QuoteItem{{MenuItemID: testItem, Quantity: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Subtotal != "20.00" || q.Tax != "2.00" || q.DeliveryFee != "2.99" || q.Total != "24.99" || q.Currency != "EUR" {
+		t.Fatalf("quote=%+v", q)
+	}
+}

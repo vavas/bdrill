@@ -10,11 +10,12 @@ import (
 
 // Server exposes pricing-service HTTP API.
 type Server struct {
-	svc *Service
+	svc  *Service
+	auth AuthConfig
 }
 
-func NewServer(svc *Service) *Server {
-	return &Server{svc: svc}
+func NewServer(svc *Service, auth AuthConfig) *Server {
+	return &Server{svc: svc, auth: auth}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -26,6 +27,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /prices/overrides", s.setOverride)
 	mux.HandleFunc("GET /prices/{id}", s.getPrice)
 	mux.HandleFunc("GET /prices", s.lookupPrice)
+	mux.HandleFunc("POST /quotes", s.quote)
 	return mux
 }
 
@@ -36,7 +38,22 @@ func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (s *Server) requireOpsTenant(w http.ResponseWriter, r *http.Request) bool {
+	if !s.auth.isOpsAuthorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "ops auth required: X-Ops-API-Key or Bearer GVT with role=ops"})
+		return false
+	}
+	if requireTenant(r) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "X-Tenant-ID is required"})
+		return false
+	}
+	return true
+}
+
 func (s *Server) setPrice(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOpsTenant(w, r) {
+		return
+	}
 	var req SetPriceRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -71,6 +88,9 @@ func (s *Server) lookupPrice(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createPromo(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOpsTenant(w, r) {
+		return
+	}
 	var req CreatePromoRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -85,6 +105,9 @@ func (s *Server) createPromo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) setOverride(w http.ResponseWriter, r *http.Request) {
+	if !s.requireOpsTenant(w, r) {
+		return
+	}
 	var req SetOverrideRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -110,6 +133,20 @@ func (s *Server) calculate(w http.ResponseWriter, r *http.Request) {
 		at = t.UTC()
 	}
 	out, err := s.svc.Calculate(r.Context(), q.Get("restaurant_id"), q.Get("item_id"), q.Get("region"), at)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) quote(w http.ResponseWriter, r *http.Request) {
+	var req QuoteRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	out, err := s.svc.Quote(r.Context(), req)
 	if err != nil {
 		writeErr(w, err)
 		return

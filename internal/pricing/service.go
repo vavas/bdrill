@@ -18,11 +18,8 @@ func NewService(store Repository) *Service {
 
 // SetPrice creates or replaces the active base price for a menu item.
 func (s *Service) SetPrice(ctx context.Context, req SetPriceRequest) (*Price, error) {
-	if !strings.HasPrefix(req.RestaurantID, "rst_") {
-		return nil, fmt.Errorf("%w: restaurant_id must start with rst_", ErrInvalidRequest)
-	}
-	if !strings.HasPrefix(req.ItemID, "mit_") {
-		return nil, fmt.Errorf("%w: item_id must start with mit_", ErrInvalidRequest)
+	if err := validateRestaurantItem(req.RestaurantID, req.ItemID); err != nil {
+		return nil, err
 	}
 	if _, err := parseAmount(req.BaseAmount); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
@@ -37,13 +34,20 @@ func (s *Service) SetPrice(ctx context.Context, req SetPriceRequest) (*Price, er
 	}
 
 	now := time.Now().UTC()
-	id, err := NewPriceID(req.RestaurantID)
-	if err != nil {
-		return nil, err
-	}
-	// If an active price exists, update it in place (keep price_id stable for GET).
-	if existing, err := s.store.FindActivePrice(ctx, req.RestaurantID, req.ItemID); err == nil {
-		id = existing.PriceID
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		id, err := NewPriceID(req.RestaurantID)
+		if err != nil {
+			return nil, err
+		}
+		createdAt := now
+		// If an active price exists, update it in place (keep price_id stable for GET).
+		if existing, err := s.store.FindActivePrice(ctx, req.RestaurantID, req.ItemID); err == nil {
+			id = existing.PriceID
+			createdAt = existing.CreatedAt
+		} else if err != ErrNotFound {
+			return nil, err
+		}
 		p := &Price{
 			PriceID:      id,
 			RestaurantID: req.RestaurantID,
@@ -51,7 +55,7 @@ func (s *Service) SetPrice(ctx context.Context, req SetPriceRequest) (*Price, er
 			BaseAmount:   formatAmount(mustParse(req.BaseAmount)),
 			Currency:     currency,
 			Active:       active,
-			CreatedAt:    existing.CreatedAt,
+			CreatedAt:    createdAt,
 			UpdatedAt:    now,
 		}
 		env, err := s.priceEnvelope(p, "PriceUpdated", now)
@@ -59,31 +63,15 @@ func (s *Service) SetPrice(ctx context.Context, req SetPriceRequest) (*Price, er
 			return nil, err
 		}
 		if err := s.store.UpsertPriceWithOutbox(ctx, p, env); err != nil {
+			if err == ErrConflict {
+				last = err
+				continue
+			}
 			return nil, err
 		}
 		return p, nil
-	} else if err != ErrNotFound {
-		return nil, err
 	}
-
-	p := &Price{
-		PriceID:      id,
-		RestaurantID: req.RestaurantID,
-		ItemID:       req.ItemID,
-		BaseAmount:   formatAmount(mustParse(req.BaseAmount)),
-		Currency:     currency,
-		Active:       active,
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}
-	env, err := s.priceEnvelope(p, "PriceUpdated", now)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.store.UpsertPriceWithOutbox(ctx, p, env); err != nil {
-		return nil, err
-	}
-	return p, nil
+	return nil, last
 }
 
 func (s *Service) GetPrice(ctx context.Context, priceID string) (*Price, error) {
@@ -99,8 +87,8 @@ func (s *Service) LookupActive(ctx context.Context, restaurantID, itemID string)
 
 // CreatePromotion registers a time-bounded promo and emits PriceUpdated.
 func (s *Service) CreatePromotion(ctx context.Context, req CreatePromoRequest) (*Promotion, error) {
-	if !strings.HasPrefix(req.RestaurantID, "rst_") || !strings.HasPrefix(req.ItemID, "mit_") {
-		return nil, fmt.Errorf("%w: restaurant_id and item_id required with rst_/mit_ prefixes", ErrInvalidRequest)
+	if err := validateRestaurantItem(req.RestaurantID, req.ItemID); err != nil {
+		return nil, err
 	}
 	if req.PromoAmount == "" && req.DiscountPercent == "" {
 		return nil, fmt.Errorf("%w: promo_amount or discount_percent required", ErrInvalidRequest)
@@ -192,7 +180,7 @@ func (s *Service) SetRegionalOverride(ctx context.Context, req SetOverrideReques
 		OverrideID:   id,
 		RestaurantID: req.RestaurantID,
 		Region:       region,
-		Multiplier:   formatAmount(mult),
+		Multiplier:   formatMultiplier(mult),
 		Currency:     currency,
 		CreatedAt:    now,
 		UpdatedAt:    now,
@@ -276,7 +264,7 @@ func (s *Service) Calculate(ctx context.Context, restaurantID, itemID, region st
 				candidate = regional * (1 - pct/100)
 			}
 		}
-		if bestPromo == nil || candidate < best {
+		if candidate < regional && (bestPromo == nil || candidate < best) {
 			best = candidate
 			bestPromo = p
 		}
@@ -287,6 +275,74 @@ func (s *Service) Calculate(ctx context.Context, restaurantID, itemID, region st
 		out.FinalAmount = formatAmount(best)
 	}
 	return out, nil
+}
+
+func validateRestaurantItem(restaurantID, itemID string) error {
+	if !strings.HasPrefix(restaurantID, "rst_") {
+		return fmt.Errorf("%w: restaurant_id must start with rst_", ErrInvalidRequest)
+	}
+	embedded, _, err := ParsePrefixedID("mit", itemID)
+	if err != nil {
+		return fmt.Errorf("%w: item_id must be mit_{restaurant_id}_{ulid}", ErrInvalidRequest)
+	}
+	if embedded != restaurantID {
+		return fmt.Errorf("%w: item_id does not belong to restaurant_id", ErrInvalidRequest)
+	}
+	return nil
+}
+
+const (
+	quoteTaxRate          = 0.10
+	quoteDeliveryFeeCents = 2.99
+)
+
+// Quote prices a basket for order-service POST /quotes.
+func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*Quote, error) {
+	region, err := normalizeRegion(req.Region)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	if !strings.HasPrefix(req.RestaurantID, "rst_") {
+		return nil, fmt.Errorf("%w: restaurant_id must start with rst_", ErrInvalidRequest)
+	}
+	if len(req.Items) == 0 {
+		return nil, fmt.Errorf("%w: items required", ErrInvalidRequest)
+	}
+	now := time.Now().UTC()
+	var subtotal float64
+	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
+	for _, it := range req.Items {
+		if it.Quantity <= 0 {
+			return nil, fmt.Errorf("%w: invalid quantity", ErrInvalidRequest)
+		}
+		calc, err := s.Calculate(ctx, req.RestaurantID, it.MenuItemID, region, now)
+		if err != nil {
+			return nil, err
+		}
+		unit, err := parseAmount(calc.FinalAmount)
+		if err != nil {
+			return nil, err
+		}
+		subtotal += unit * float64(it.Quantity)
+		if currency == "" {
+			currency = calc.Currency
+		}
+	}
+	if currency == "" {
+		currency = DefaultCurrencies[region]
+	}
+	tax := subtotal * quoteTaxRate
+	fee := 0.0
+	if req.Fulfillment == "delivery" {
+		fee = quoteDeliveryFeeCents
+	}
+	return &Quote{
+		Subtotal:    formatAmount(subtotal),
+		Tax:         formatAmount(tax),
+		DeliveryFee: formatAmount(fee),
+		Total:       formatAmount(subtotal + tax + fee),
+		Currency:    currency,
+	}, nil
 }
 
 func (s *Service) priceEnvelope(p *Price, eventType string, now time.Time) (EventEnvelope, error) {

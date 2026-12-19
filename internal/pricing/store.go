@@ -3,10 +3,12 @@ package pricing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -88,6 +90,11 @@ func (s *Store) UpsertPriceWithOutbox(ctx context.Context, p *Price, env EventEn
 	}
 	defer tx.Rollback(ctx)
 
+	_, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, p.RestaurantID+"|"+p.ItemID)
+	if err != nil {
+		return err
+	}
+
 	// Deactivate prior active rows for same restaurant+item when upserting active price.
 	if p.Active {
 		_, err = tx.Exec(ctx, `
@@ -98,7 +105,6 @@ WHERE restaurant_id=$1 AND item_id=$2 AND active=true AND price_id<>$4`,
 			return err
 		}
 	}
-
 	_, err = tx.Exec(ctx, `
 INSERT INTO prices (price_id, restaurant_id, item_id, base_amount, currency, active, created_at, updated_at)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
@@ -110,6 +116,10 @@ ON CONFLICT (price_id) DO UPDATE SET
 		p.PriceID, p.RestaurantID, p.ItemID, p.BaseAmount, p.Currency, p.Active, p.CreatedAt, p.UpdatedAt,
 	)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return ErrConflict
+		}
 		return fmt.Errorf("upsert price: %w", err)
 	}
 	if err := insertOutbox(ctx, tx, env, p.RestaurantID, payload); err != nil {
