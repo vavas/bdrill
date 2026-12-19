@@ -27,9 +27,9 @@ func TestDeliveryIDEmbedsRestaurant(t *testing.T) {
 }
 
 func TestETACalculation(t *testing.T) {
-	courier := GeoPoint{Lat: 52.5200, Lng: 13.4050}  // Berlin center
-	pickup := GeoPoint{Lat: 52.5205, Lng: 13.4055}   // ~70m away
-	dropoff := GeoPoint{Lat: 52.5300, Lng: 13.4200}  // ~1.5km from pickup
+	courier := GeoPoint{Lat: 52.5200, Lng: 13.4050} // Berlin center
+	pickup := GeoPoint{Lat: 52.5205, Lng: 13.4055}  // ~70m away
+	dropoff := GeoPoint{Lat: 52.5300, Lng: 13.4200} // ~1.5km from pickup
 
 	eta := CalculateETASeconds(courier, pickup, dropoff)
 	if eta < 60 {
@@ -64,21 +64,21 @@ func TestCourierAssignmentNearestInZone(t *testing.T) {
 	svc := NewService(store)
 
 	near, err := svc.CreateCourier(ctx, CreateCourierRequest{
-		Name: "Near", Phone: "+100", RestaurantID: testRST,
+		TenantID: "brand-acme", Name: "Near", Phone: "+100", RestaurantID: testRST,
 		Lat: 52.5201, Lng: 13.4051,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = svc.CreateCourier(ctx, CreateCourierRequest{
-		Name: "Far", Phone: "+200", RestaurantID: testRST,
+		TenantID: "brand-acme", Name: "Far", Phone: "+200", RestaurantID: testRST,
 		Lat: 52.5400, Lng: 13.4500,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = svc.CreateCourier(ctx, CreateCourierRequest{
-		Name: "Outside", Phone: "+300", RestaurantID: testRST,
+		TenantID: "brand-acme", Name: "Outside", Phone: "+300", RestaurantID: testRST,
 		Lat: 53.0, Lng: 14.0, // outside default 15km? actually ~60km — outside
 	})
 	if err != nil {
@@ -115,7 +115,7 @@ func TestCourierAssignmentNearestInZone(t *testing.T) {
 		t.Fatalf("outbox row=%+v", row)
 	}
 
-	busy, err := svc.ListCouriers(ctx, testRST, CourierBusy)
+	busy, err := svc.ListCouriers(ctx, "brand-acme", testRST, CourierBusy)
 	if err != nil || len(busy) != 1 || busy[0].CourierID != near.CourierID {
 		t.Fatalf("busy=%v err=%v", busy, err)
 	}
@@ -127,7 +127,7 @@ func TestStateTransitions(t *testing.T) {
 	svc := NewService(store)
 
 	courier, err := svc.CreateCourier(ctx, CreateCourierRequest{
-		Name: "C1", Phone: "+1", RestaurantID: testRST, Lat: 52.52, Lng: 13.40,
+		TenantID: "brand-acme", Name: "C1", Phone: "+1", RestaurantID: testRST, Lat: 52.52, Lng: 13.40,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -191,13 +191,13 @@ func TestManualAssignOverride(t *testing.T) {
 	svc := NewService(store)
 
 	c1, err := svc.CreateCourier(ctx, CreateCourierRequest{
-		Name: "A", Phone: "+1", RestaurantID: testRST, Lat: 52.5200, Lng: 13.4050,
+		TenantID: "t", Name: "A", Phone: "+1", RestaurantID: testRST, Lat: 52.5200, Lng: 13.4050,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c2, err := svc.CreateCourier(ctx, CreateCourierRequest{
-		Name: "B", Phone: "+2", RestaurantID: testRST, Lat: 52.5202, Lng: 13.4052,
+		TenantID: "t", Name: "B", Phone: "+2", RestaurantID: testRST, Lat: 52.5202, Lng: 13.4052,
 	})
 	if err != nil {
 		t.Fatal(err)

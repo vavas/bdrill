@@ -77,6 +77,8 @@ func TestTransitionWritesOutbox(t *testing.T) {
 		Region:       "eu",
 		Fulfillment:  "delivery",
 		Items:        []OrderItem{{MenuItemID: "pizza", Quantity: 1}},
+		Pickup:       &Dropoff{Lat: 52.52, Lng: 13.40},
+		Dropoff:      &Dropoff{Lat: 52.53, Lng: 13.41},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -94,5 +96,44 @@ func TestTransitionWritesOutbox(t *testing.T) {
 	_, err = svc.Transition(ctx, created.Order.OrderID, StatusReady, "t")
 	if err == nil {
 		t.Fatal("skip preparing should fail")
+	}
+}
+
+func TestCreateDeliveryRequiresCoords(t *testing.T) {
+	svc := NewService(NewMemoryStore(), NewMemoryIdempotency(), StubMenuClient{}, StubPricingClient{})
+	key, _ := NewEventULID()
+	_, err := svc.Create(context.Background(), key, "t", "u", CreateOrderRequest{
+		RestaurantID: "1",
+		Region:       "eu",
+		Fulfillment:  "delivery",
+		Items:        []OrderItem{{MenuItemID: "pizza", Quantity: 1}},
+	})
+	if err == nil {
+		t.Fatal("delivery without coords should fail")
+	}
+}
+
+func TestCreatePersistsPickup(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := NewService(store, NewMemoryIdempotency(), StubMenuClient{}, StubPricingClient{})
+	key, _ := NewEventULID()
+	created, err := svc.Create(ctx, key, "t", "u", CreateOrderRequest{
+		RestaurantID: "1",
+		Region:       "eu",
+		Fulfillment:  "delivery",
+		Items:        []OrderItem{{MenuItemID: "pizza", Quantity: 1}},
+		Pickup:       &Dropoff{Lat: 52.52, Lng: 13.40},
+		Dropoff:      &Dropoff{Lat: 52.53, Lng: 13.41},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get(ctx, created.Order.OrderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Pickup == nil || got.Pickup.Lat != 52.52 {
+		t.Fatalf("pickup not persisted: %+v", got.Pickup)
 	}
 }

@@ -36,6 +36,7 @@ type Delivery struct {
 	DeliveryID   string       `json:"delivery_id"`
 	OrderID      string       `json:"order_id"`
 	TenantID     string       `json:"tenant_id"`
+	UserID       string       `json:"user_id,omitempty"`
 	RestaurantID string       `json:"restaurant_id"`
 	Region       string       `json:"region"`
 	CourierID    string       `json:"courier_id,omitempty"`
@@ -51,6 +52,7 @@ type Delivery struct {
 // Courier is an in-house fleet member.
 type Courier struct {
 	CourierID    string    `json:"courier_id"`
+	TenantID     string    `json:"tenant_id"`
 	Name         string    `json:"name"`
 	Phone        string    `json:"phone"`
 	Status       string    `json:"status"`
@@ -63,6 +65,7 @@ type Courier struct {
 
 // CreateCourierRequest is POST /couriers body.
 type CreateCourierRequest struct {
+	TenantID     string  `json:"tenant_id,omitempty"`
 	Name         string  `json:"name"`
 	Phone        string  `json:"phone"`
 	RestaurantID string  `json:"restaurant_id"`
@@ -92,6 +95,7 @@ type TransitionRequest struct {
 type CreateDeliveryRequest struct {
 	OrderID      string       `json:"order_id"`
 	TenantID     string       `json:"tenant_id"`
+	UserID       string       `json:"user_id,omitempty"`
 	RestaurantID string       `json:"restaurant_id"`
 	Region       string       `json:"region"`
 	Pickup       AddressPoint `json:"pickup"`

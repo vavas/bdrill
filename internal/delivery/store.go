@@ -23,6 +23,7 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `
 CREATE TABLE IF NOT EXISTS couriers (
   courier_id     TEXT PRIMARY KEY,
+  tenant_id      TEXT NOT NULL DEFAULT '',
   name           TEXT NOT NULL,
   phone          TEXT NOT NULL,
   status         TEXT NOT NULL,
@@ -32,12 +33,15 @@ CREATE TABLE IF NOT EXISTS couriers (
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE couriers ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS couriers_restaurant_status_idx ON couriers (restaurant_id, status);
+CREATE INDEX IF NOT EXISTS couriers_tenant_restaurant_status_idx ON couriers (tenant_id, restaurant_id, status);
 
 CREATE TABLE IF NOT EXISTS deliveries (
   delivery_id    TEXT PRIMARY KEY,
   order_id       TEXT NOT NULL UNIQUE,
   tenant_id      TEXT NOT NULL,
+  user_id        TEXT NOT NULL DEFAULT '',
   restaurant_id  TEXT NOT NULL,
   region         TEXT NOT NULL,
   courier_id     TEXT,
@@ -49,8 +53,10 @@ CREATE TABLE IF NOT EXISTS deliveries (
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS deliveries_restaurant_id_idx ON deliveries (restaurant_id);
 CREATE INDEX IF NOT EXISTS deliveries_status_idx ON deliveries (status);
+CREATE INDEX IF NOT EXISTS deliveries_user_id_idx ON deliveries (user_id);
 
 CREATE TABLE IF NOT EXISTS delivery_outbox (
   id             BIGSERIAL PRIMARY KEY,
@@ -94,10 +100,10 @@ func (s *Store) CreateDeliveryWithOutbox(ctx context.Context, d *Delivery, env E
 	}
 	_, err = tx.Exec(ctx, `
 INSERT INTO deliveries (
-  delivery_id, order_id, tenant_id, restaurant_id, region, courier_id, status,
+  delivery_id, order_id, tenant_id, user_id, restaurant_id, region, courier_id, status,
   pickup_json, dropoff_json, eta_seconds, zone_radius_m, created_at, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		d.DeliveryID, d.OrderID, d.TenantID, d.RestaurantID, d.Region, courier, d.Status,
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+		d.DeliveryID, d.OrderID, d.TenantID, d.UserID, d.RestaurantID, d.Region, courier, d.Status,
 		pickupJSON, dropoffJSON, d.ETASeconds, d.ZoneRadiusM, d.CreatedAt, d.UpdatedAt,
 	)
 	if err != nil {
@@ -189,18 +195,72 @@ WHERE courier_id=$1 AND status=$4`,
 	return nil
 }
 
-func (s *Store) ReleaseCourierAvailable(ctx context.Context, courierID string, now time.Time) error {
+func (s *Store) ReleaseCourierIfIdle(ctx context.Context, courierID string, now time.Time) error {
 	tag, err := s.pool.Exec(ctx, `
-UPDATE couriers SET status=$2, updated_at=$3 WHERE courier_id=$1`,
+UPDATE couriers SET status=$2, updated_at=$3
+WHERE courier_id=$1
+  AND NOT EXISTS (
+    SELECT 1 FROM deliveries
+    WHERE courier_id=$1 AND status IN ('assigned','picked_up','out_for_delivery')
+  )`,
 		courierID, CourierAvailable, now,
 	)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM couriers WHERE courier_id=$1)`, courierID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
 	}
 	return nil
+}
+
+func (s *Store) PatchCourierIfIdle(ctx context.Context, courierID, fromStatus string, next *Courier) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var current string
+	err = tx.QueryRow(ctx, `SELECT status FROM couriers WHERE courier_id=$1 FOR UPDATE`, courierID).Scan(&current)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
+	}
+	if current != fromStatus {
+		return ErrConflict
+	}
+	if next.Status == CourierAvailable || next.Status == CourierOffline {
+		var n int
+		if err := tx.QueryRow(ctx, `
+SELECT COUNT(*) FROM deliveries
+WHERE courier_id=$1 AND status IN ('assigned','picked_up','out_for_delivery')`, courierID).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return fmt.Errorf("%w: courier has an active delivery", ErrConflict)
+		}
+	}
+	tag, err := tx.Exec(ctx, `
+UPDATE couriers SET name=$2, phone=$3, status=$4, restaurant_id=$5, lat=$6, lng=$7, updated_at=$8
+WHERE courier_id=$1 AND status=$9`,
+		courierID, next.Name, next.Phone, next.Status, next.RestaurantID, next.Lat, next.Lng, next.UpdatedAt, fromStatus,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) AssignCreateAtomic(ctx context.Context, d *Delivery, courierID string, env EventEnvelope, now time.Time) error {
@@ -236,10 +296,10 @@ WHERE courier_id=$1 AND status=$4`,
 
 	_, err = tx.Exec(ctx, `
 INSERT INTO deliveries (
-  delivery_id, order_id, tenant_id, restaurant_id, region, courier_id, status,
+  delivery_id, order_id, tenant_id, user_id, restaurant_id, region, courier_id, status,
   pickup_json, dropoff_json, eta_seconds, zone_radius_m, created_at, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		d.DeliveryID, d.OrderID, d.TenantID, d.RestaurantID, d.Region, courierID, d.Status,
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+		d.DeliveryID, d.OrderID, d.TenantID, d.UserID, d.RestaurantID, d.Region, courierID, d.Status,
 		pickupJSON, dropoffJSON, d.ETASeconds, d.ZoneRadiusM, d.CreatedAt, d.UpdatedAt,
 	)
 	if err != nil {
@@ -313,8 +373,75 @@ VALUES ($1,$2,$3,$4,$5)`,
 	}
 	if prevCourierID != "" && prevCourierID != newCourierID {
 		_, err = tx.Exec(ctx, `
-UPDATE couriers SET status=$2, updated_at=$3 WHERE courier_id=$1`,
+UPDATE couriers SET status=$2, updated_at=$3
+WHERE courier_id=$1
+  AND NOT EXISTS (
+    SELECT 1 FROM deliveries
+    WHERE courier_id=$1 AND status IN ('assigned','picked_up','out_for_delivery')
+  )`,
 			prevCourierID, CourierAvailable, now,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) TerminateAndRelease(ctx context.Context, d *Delivery, env EventEnvelope, fromStatus string, now time.Time) error {
+	pickupJSON, err := json.Marshal(d.Pickup)
+	if err != nil {
+		return err
+	}
+	dropoffJSON, err := json.Marshal(d.Dropoff)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var courier any
+	if d.CourierID != "" {
+		courier = d.CourierID
+	}
+	tag, err := tx.Exec(ctx, `
+UPDATE deliveries SET
+  courier_id=$2, status=$3, pickup_json=$4, dropoff_json=$5,
+  eta_seconds=$6, zone_radius_m=$7, updated_at=$8
+WHERE delivery_id=$1 AND status=$9`,
+		d.DeliveryID, courier, d.Status, pickupJSON, dropoffJSON,
+		d.ETASeconds, d.ZoneRadiusM, d.UpdatedAt, fromStatus,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	_, err = tx.Exec(ctx, `
+INSERT INTO delivery_outbox (event_id, event_type, topic, partition_key, payload_json)
+VALUES ($1,$2,$3,$4,$5)`,
+		env.EventID, env.EventType, "delivery.events", d.RestaurantID, payload,
+	)
+	if err != nil {
+		return err
+	}
+	if d.CourierID != "" {
+		_, err = tx.Exec(ctx, `
+UPDATE couriers SET status=$2, updated_at=$3
+WHERE courier_id=$1
+  AND NOT EXISTS (
+    SELECT 1 FROM deliveries
+    WHERE courier_id=$1 AND status IN ('assigned','picked_up','out_for_delivery')
+  )`,
+			d.CourierID, CourierAvailable, now,
 		)
 		if err != nil {
 			return err
@@ -325,7 +452,7 @@ UPDATE couriers SET status=$2, updated_at=$3 WHERE courier_id=$1`,
 
 func (s *Store) GetDelivery(ctx context.Context, deliveryID string) (*Delivery, error) {
 	row := s.pool.QueryRow(ctx, `
-SELECT delivery_id, order_id, tenant_id, restaurant_id, region, COALESCE(courier_id,''),
+SELECT delivery_id, order_id, tenant_id, user_id, restaurant_id, region, COALESCE(courier_id,''),
        status, pickup_json, dropoff_json, eta_seconds, zone_radius_m, created_at, updated_at
 FROM deliveries WHERE delivery_id=$1`, deliveryID)
 	return scanDelivery(row)
@@ -333,7 +460,7 @@ FROM deliveries WHERE delivery_id=$1`, deliveryID)
 
 func (s *Store) GetDeliveryByOrder(ctx context.Context, orderID string) (*Delivery, error) {
 	row := s.pool.QueryRow(ctx, `
-SELECT delivery_id, order_id, tenant_id, restaurant_id, region, COALESCE(courier_id,''),
+SELECT delivery_id, order_id, tenant_id, user_id, restaurant_id, region, COALESCE(courier_id,''),
        status, pickup_json, dropoff_json, eta_seconds, zone_radius_m, created_at, updated_at
 FROM deliveries WHERE order_id=$1`, orderID)
 	return scanDelivery(row)
@@ -341,26 +468,31 @@ FROM deliveries WHERE order_id=$1`, orderID)
 
 func (s *Store) CreateCourier(ctx context.Context, c *Courier) error {
 	_, err := s.pool.Exec(ctx, `
-INSERT INTO couriers (courier_id, name, phone, status, restaurant_id, lat, lng, created_at, updated_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		c.CourierID, c.Name, c.Phone, c.Status, c.RestaurantID, c.Lat, c.Lng, c.CreatedAt, c.UpdatedAt,
+INSERT INTO couriers (courier_id, tenant_id, name, phone, status, restaurant_id, lat, lng, created_at, updated_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		c.CourierID, c.TenantID, c.Name, c.Phone, c.Status, c.RestaurantID, c.Lat, c.Lng, c.CreatedAt, c.UpdatedAt,
 	)
 	return err
 }
 
 func (s *Store) GetCourier(ctx context.Context, courierID string) (*Courier, error) {
 	row := s.pool.QueryRow(ctx, `
-SELECT courier_id, name, phone, status, restaurant_id, lat, lng, created_at, updated_at
+SELECT courier_id, tenant_id, name, phone, status, restaurant_id, lat, lng, created_at, updated_at
 FROM couriers WHERE courier_id=$1`, courierID)
 	return scanCourier(row)
 }
 
-func (s *Store) ListCouriers(ctx context.Context, restaurantID, status string) ([]Courier, error) {
+func (s *Store) ListCouriers(ctx context.Context, tenantID, restaurantID, status string) ([]Courier, error) {
 	q := `
-SELECT courier_id, name, phone, status, restaurant_id, lat, lng, created_at, updated_at
+SELECT courier_id, tenant_id, name, phone, status, restaurant_id, lat, lng, created_at, updated_at
 FROM couriers WHERE 1=1`
-	args := make([]any, 0, 2)
+	args := make([]any, 0, 3)
 	n := 1
+	if tenantID != "" {
+		q += fmt.Sprintf(" AND tenant_id=$%d", n)
+		args = append(args, tenantID)
+		n++
+	}
 	if restaurantID != "" {
 		q += fmt.Sprintf(" AND restaurant_id=$%d", n)
 		args = append(args, restaurantID)
@@ -441,7 +573,7 @@ func scanDelivery(row scannable) (*Delivery, error) {
 	var d Delivery
 	var pickupJSON, dropoffJSON []byte
 	err := row.Scan(
-		&d.DeliveryID, &d.OrderID, &d.TenantID, &d.RestaurantID, &d.Region, &d.CourierID,
+		&d.DeliveryID, &d.OrderID, &d.TenantID, &d.UserID, &d.RestaurantID, &d.Region, &d.CourierID,
 		&d.Status, &pickupJSON, &dropoffJSON, &d.ETASeconds, &d.ZoneRadiusM, &d.CreatedAt, &d.UpdatedAt,
 	)
 	if err != nil {
@@ -461,7 +593,7 @@ func scanDelivery(row scannable) (*Delivery, error) {
 
 func scanCourier(row scannable) (*Courier, error) {
 	var c Courier
-	err := row.Scan(&c.CourierID, &c.Name, &c.Phone, &c.Status, &c.RestaurantID, &c.Lat, &c.Lng, &c.CreatedAt, &c.UpdatedAt)
+	err := row.Scan(&c.CourierID, &c.TenantID, &c.Name, &c.Phone, &c.Status, &c.RestaurantID, &c.Lat, &c.Lng, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, ErrNotFound

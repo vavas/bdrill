@@ -4,13 +4,13 @@ import "fmt"
 
 // Order status values for the order-service FSM.
 const (
-	StatusPlaced          = "placed"
-	StatusConfirmed       = "confirmed"
-	StatusPreparing       = "preparing"
-	StatusReady           = "ready"
-	StatusOutForDelivery  = "out_for_delivery"
-	StatusDelivered       = "delivered"
-	StatusCancelled       = "cancelled"
+	StatusPlaced         = "placed"
+	StatusConfirmed      = "confirmed"
+	StatusPreparing      = "preparing"
+	StatusReady          = "ready"
+	StatusOutForDelivery = "out_for_delivery"
+	StatusDelivered      = "delivered"
+	StatusCancelled      = "cancelled"
 )
 
 // allowedTransitions maps current status → set of valid next statuses.
@@ -33,7 +33,6 @@ var allowedTransitions = map[string]map[string]struct{}{
 	},
 	StatusOutForDelivery: {
 		StatusDelivered: {},
-		StatusCancelled: {}, // DeliveryFailed
 	},
 	StatusDelivered: {},
 	StatusCancelled: {},
@@ -47,6 +46,17 @@ func CanTransition(from, to string) bool {
 	}
 	_, ok = next[to]
 	return ok
+}
+
+// CanFailFromDelivery reports whether DeliveryFailed may cancel the order.
+// Customer/payment cancel stays blocked after out_for_delivery.
+func CanFailFromDelivery(from string) bool {
+	switch from {
+	case StatusReady, StatusOutForDelivery:
+		return true
+	default:
+		return false
+	}
 }
 
 // TransitionEventType returns the Kafka event_type for a status change.

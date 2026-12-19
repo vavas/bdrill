@@ -1,6 +1,7 @@
 -- +goose Up
 CREATE TABLE IF NOT EXISTS couriers (
   courier_id     TEXT PRIMARY KEY,
+  tenant_id      TEXT NOT NULL DEFAULT '',
   name           TEXT NOT NULL,
   phone          TEXT NOT NULL,
   status         TEXT NOT NULL,
@@ -11,11 +12,13 @@ CREATE TABLE IF NOT EXISTS couriers (
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS couriers_restaurant_status_idx ON couriers (restaurant_id, status);
+CREATE INDEX IF NOT EXISTS couriers_tenant_restaurant_status_idx ON couriers (tenant_id, restaurant_id, status);
 
 CREATE TABLE IF NOT EXISTS deliveries (
   delivery_id    TEXT PRIMARY KEY,
   order_id       TEXT NOT NULL UNIQUE,
   tenant_id      TEXT NOT NULL,
+  user_id        TEXT NOT NULL DEFAULT '',
   restaurant_id  TEXT NOT NULL,
   region         TEXT NOT NULL,
   courier_id     TEXT,

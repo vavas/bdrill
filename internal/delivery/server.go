@@ -36,17 +36,18 @@ func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) requireTenantAuth(w http.ResponseWriter, r *http.Request) (tenantID string, ok bool) {
-	if !s.auth.isAuthenticated(r) {
+func (s *Server) requireTenantAuth(w http.ResponseWriter, r *http.Request) (tenantID string, id callerIdentity, ok bool) {
+	id, authed := s.auth.identify(r)
+	if !authed {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required: Bearer GVT or X-Ops-API-Key"})
-		return "", false
+		return "", callerIdentity{}, false
 	}
 	tenantID = requireTenant(r)
 	if tenantID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "X-Tenant-ID is required"})
-		return "", false
+		return "", callerIdentity{}, false
 	}
-	return tenantID, true
+	return tenantID, id, true
 }
 
 func (s *Server) requireOpsTenant(w http.ResponseWriter, r *http.Request) (tenantID string, ok bool) {
@@ -63,7 +64,7 @@ func (s *Server) requireOpsTenant(w http.ResponseWriter, r *http.Request) (tenan
 }
 
 func (s *Server) getDelivery(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := s.requireTenantAuth(w, r)
+	tenantID, id, ok := s.requireTenantAuth(w, r)
 	if !ok {
 		return
 	}
@@ -74,6 +75,10 @@ func (s *Server) getDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 	if d.TenantID != tenantID {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "tenant mismatch"})
+		return
+	}
+	if !id.ops && (d.UserID == "" || d.UserID != id.userID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "not the delivery owner"})
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
@@ -136,7 +141,7 @@ func (s *Server) transitionDelivery(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listCouriers(w http.ResponseWriter, r *http.Request) {
-	_, ok := s.requireTenantAuth(w, r)
+	tenantID, ok := s.requireOpsTenant(w, r)
 	if !ok {
 		return
 	}
@@ -152,7 +157,7 @@ func (s *Server) listCouriers(w http.ResponseWriter, r *http.Request) {
 	if status == "all" {
 		status = ""
 	}
-	list, err := s.svc.ListCouriers(r.Context(), restaurantID, status)
+	list, err := s.svc.ListCouriers(r.Context(), tenantID, restaurantID, status)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -164,7 +169,7 @@ func (s *Server) listCouriers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createCourier(w http.ResponseWriter, r *http.Request) {
-	_, ok := s.requireOpsTenant(w, r)
+	tenantID, ok := s.requireOpsTenant(w, r)
 	if !ok {
 		return
 	}
@@ -173,6 +178,7 @@ func (s *Server) createCourier(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
+	req.TenantID = tenantID
 	c, err := s.svc.CreateCourier(r.Context(), req)
 	if err != nil {
 		writeErr(w, err)
@@ -182,8 +188,17 @@ func (s *Server) createCourier(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) patchCourierStatus(w http.ResponseWriter, r *http.Request) {
-	_, ok := s.requireOpsTenant(w, r)
+	tenantID, ok := s.requireOpsTenant(w, r)
 	if !ok {
+		return
+	}
+	existing, err := s.svc.GetCourier(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if existing.TenantID != tenantID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "tenant mismatch"})
 		return
 	}
 	var req PatchCourierStatusRequest

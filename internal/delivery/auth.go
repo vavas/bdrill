@@ -1,11 +1,16 @@
 package delivery
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/vavas/bdrill/internal/gvt"
 )
+
+func fmtUserID(id int64) string {
+	return fmt.Sprintf("%d", id)
+}
 
 // AuthConfig controls tenant and ops checks for delivery-service.
 type AuthConfig struct {
@@ -60,4 +65,32 @@ func bearerToken(header string) string {
 		return ""
 	}
 	return strings.TrimSpace(strings.TrimPrefix(header, prefix))
+}
+
+type callerIdentity struct {
+	ops    bool
+	userID string
+}
+
+func (a AuthConfig) identify(r *http.Request) (callerIdentity, bool) {
+	if a.OpsAPIKey != "" {
+		if key := strings.TrimSpace(r.Header.Get("X-Ops-API-Key")); key != "" && key == a.OpsAPIKey {
+			return callerIdentity{ops: true}, true
+		}
+	}
+	if len(a.JWTSecret) == 0 {
+		return callerIdentity{}, false
+	}
+	raw := bearerToken(r.Header.Get("Authorization"))
+	if raw == "" {
+		return callerIdentity{}, false
+	}
+	claims, err := gvt.Parse(a.JWTSecret, raw)
+	if err != nil {
+		return callerIdentity{}, false
+	}
+	return callerIdentity{
+		ops:    claims.Role == gvt.RoleOps,
+		userID: fmtUserID(claims.UserID),
+	}, true
 }

@@ -119,17 +119,48 @@ func (c *OrderEventConsumer) Run(ctx context.Context) {
 			log.Printf("delivery kafka consume: %v", err)
 			continue
 		}
-		if err := c.handle(ctx, msg.Value); err != nil {
-			log.Printf("delivery kafka handle: %v", err)
-			// Permanent validation errors: commit to avoid poison-pill loops.
-			// Transient errors (DB, no courier): do NOT commit so the message is retried.
-			if !errors.Is(err, ErrInvalidRequest) {
-				continue
+		backoff := 200 * time.Millisecond
+		for {
+			err := c.handle(ctx, msg.Value)
+			if permanentKafkaError(err) {
+				if err != nil {
+					log.Printf("delivery kafka handle permanent: %v", err)
+				}
+				if cerr := c.reader.CommitMessages(ctx, msg); cerr != nil {
+					log.Printf("delivery kafka commit: %v", cerr)
+					if !sleepBackoff(ctx, backoff) {
+						return
+					}
+					if backoff < 5*time.Second {
+						backoff *= 2
+					}
+					continue
+				}
+				break
+			}
+			log.Printf("delivery kafka handle retry: %v", err)
+			if !sleepBackoff(ctx, backoff) {
+				return
+			}
+			if backoff < 5*time.Second {
+				backoff *= 2
 			}
 		}
-		if err := c.reader.CommitMessages(ctx, msg); err != nil {
-			log.Printf("delivery kafka commit: %v", err)
-		}
+	}
+}
+
+func permanentKafkaError(err error) bool {
+	return err == nil || errors.Is(err, ErrInvalidRequest)
+}
+
+func sleepBackoff(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 
@@ -157,6 +188,7 @@ func (c *OrderEventConsumer) handleOrderCreated(ctx context.Context, env EventEn
 	req := CreateDeliveryRequest{
 		OrderID:      env.OrderID,
 		TenantID:     env.TenantID,
+		UserID:       payloadUserID(env.Payload),
 		RestaurantID: env.RestaurantID,
 		Region:       env.Region,
 		AutoAssign:   true,
@@ -212,6 +244,22 @@ func payloadLatLng(payload map[string]any, latKey, lngKey string) (float64, floa
 	lat, ok1 := asFloat(payload[latKey])
 	lng, ok2 := asFloat(payload[lngKey])
 	return lat, lng, ok1 && ok2
+}
+
+func payloadUserID(payload map[string]any) string {
+	if payload == nil {
+		return ""
+	}
+	switch v := payload["user_id"].(type) {
+	case string:
+		return v
+	case float64:
+		return fmt.Sprintf("%.0f", v)
+	case json.Number:
+		return v.String()
+	default:
+		return ""
+	}
 }
 
 func asFloat(v any) (float64, bool) {

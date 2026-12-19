@@ -15,10 +15,10 @@ func NewService(store Repository) *Service {
 	return &Service{store: store}
 }
 
-// CreateCourier registers an in-house courier.
+// CreateCourier registers an in-house courier bound to a tenant.
 func (s *Service) CreateCourier(ctx context.Context, req CreateCourierRequest) (*Courier, error) {
-	if req.Name == "" || req.Phone == "" || req.RestaurantID == "" {
-		return nil, fmt.Errorf("%w: name, phone, and restaurant_id are required", ErrInvalidRequest)
+	if req.TenantID == "" || req.Name == "" || req.Phone == "" || req.RestaurantID == "" {
+		return nil, fmt.Errorf("%w: tenant_id, name, phone, and restaurant_id are required", ErrInvalidRequest)
 	}
 	status := req.Status
 	if status == "" {
@@ -34,6 +34,7 @@ func (s *Service) CreateCourier(ctx context.Context, req CreateCourierRequest) (
 	now := time.Now().UTC()
 	c := &Courier{
 		CourierID:    id,
+		TenantID:     req.TenantID,
 		Name:         req.Name,
 		Phone:        req.Phone,
 		Status:       status,
@@ -49,9 +50,14 @@ func (s *Service) CreateCourier(ctx context.Context, req CreateCourierRequest) (
 	return c, nil
 }
 
-// ListCouriers lists couriers, optionally filtered by restaurant and status.
-func (s *Service) ListCouriers(ctx context.Context, restaurantID, status string) ([]Courier, error) {
-	return s.store.ListCouriers(ctx, restaurantID, status)
+// ListCouriers lists couriers for a tenant, optionally filtered by restaurant and status.
+func (s *Service) ListCouriers(ctx context.Context, tenantID, restaurantID, status string) ([]Courier, error) {
+	return s.store.ListCouriers(ctx, tenantID, restaurantID, status)
+}
+
+// GetCourier returns a courier by id.
+func (s *Service) GetCourier(ctx context.Context, courierID string) (*Courier, error) {
+	return s.store.GetCourier(ctx, courierID)
 }
 
 // PatchCourierStatus updates courier availability and optional location.
@@ -63,15 +69,7 @@ func (s *Service) PatchCourierStatus(ctx context.Context, courierID string, req 
 	if err != nil {
 		return nil, err
 	}
-	if req.Status == CourierAvailable || req.Status == CourierOffline {
-		active, err := s.store.HasActiveDeliveryForCourier(ctx, courierID)
-		if err != nil {
-			return nil, err
-		}
-		if active {
-			return nil, fmt.Errorf("%w: courier has an active delivery", ErrConflict)
-		}
-	}
+	fromStatus := c.Status
 	c.Status = req.Status
 	if req.Lat != nil {
 		c.Lat = *req.Lat
@@ -80,7 +78,7 @@ func (s *Service) PatchCourierStatus(ctx context.Context, courierID string, req 
 		c.Lng = *req.Lng
 	}
 	c.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpdateCourier(ctx, c); err != nil {
+	if err := s.store.PatchCourierIfIdle(ctx, courierID, fromStatus, c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -123,6 +121,7 @@ func (s *Service) CreateFromOrder(ctx context.Context, req CreateDeliveryRequest
 		DeliveryID:   id,
 		OrderID:      req.OrderID,
 		TenantID:     req.TenantID,
+		UserID:       req.UserID,
 		RestaurantID: req.RestaurantID,
 		Region:       req.Region,
 		Pickup:       req.Pickup,
@@ -187,7 +186,7 @@ func (s *Service) CancelByOrder(ctx context.Context, orderID string) (*Delivery,
 		return nil, err
 	}
 	if d.Status == StatusDelivered || d.Status == StatusFailed {
-		return d, nil
+		return s.healCourierRelease(ctx, d)
 	}
 	from := d.Status
 	now := time.Now().UTC()
@@ -197,13 +196,8 @@ func (s *Service) CancelByOrder(ctx context.Context, orderID string) (*Delivery,
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.UpdateDeliveryWithOutboxIfStatus(ctx, d, env, from); err != nil {
+	if err := s.store.TerminateAndRelease(ctx, d, env, from, now); err != nil {
 		return nil, err
-	}
-	if d.CourierID != "" {
-		if err := s.store.ReleaseCourierAvailable(ctx, d.CourierID, now); err != nil {
-			return nil, err
-		}
 	}
 	return d, nil
 }
@@ -247,6 +241,9 @@ func (s *Service) resolveCourier(ctx context.Context, d *Delivery, courierID str
 		if err != nil {
 			return nil, err
 		}
+		if d.TenantID != "" && c.TenantID != d.TenantID {
+			return nil, fmt.Errorf("%w: courier tenant mismatch", ErrInvalidRequest)
+		}
 		if c.Status != CourierAvailable && c.CourierID != d.CourierID {
 			return nil, fmt.Errorf("%w: courier is not available", ErrConflict)
 		}
@@ -261,7 +258,7 @@ func (s *Service) resolveCourier(ctx context.Context, d *Delivery, courierID str
 }
 
 func (s *Service) findNearestAvailable(ctx context.Context, d *Delivery) (*Courier, error) {
-	list, err := s.store.ListCouriers(ctx, d.RestaurantID, CourierAvailable)
+	list, err := s.store.ListCouriers(ctx, d.TenantID, d.RestaurantID, CourierAvailable)
 	if err != nil {
 		return nil, err
 	}
@@ -308,14 +305,24 @@ func (s *Service) Transition(ctx context.Context, deliveryID, toStatus string) (
 	if err != nil {
 		return nil, err
 	}
+	if toStatus == StatusDelivered || toStatus == StatusFailed {
+		if err := s.store.TerminateAndRelease(ctx, d, env, from, now); err != nil {
+			return nil, err
+		}
+		return d, nil
+	}
 	if err := s.store.UpdateDeliveryWithOutboxIfStatus(ctx, d, env, from); err != nil {
 		return nil, err
 	}
+	return d, nil
+}
 
-	if (toStatus == StatusDelivered || toStatus == StatusFailed) && d.CourierID != "" {
-		if err := s.store.ReleaseCourierAvailable(ctx, d.CourierID, now); err != nil {
-			return nil, err
-		}
+func (s *Service) healCourierRelease(ctx context.Context, d *Delivery) (*Delivery, error) {
+	if d.CourierID == "" {
+		return d, nil
+	}
+	if err := s.store.ReleaseCourierIfIdle(ctx, d.CourierID, time.Now().UTC()); err != nil {
+		return nil, err
 	}
 	return d, nil
 }

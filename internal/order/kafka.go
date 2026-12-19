@@ -165,6 +165,31 @@ func (c *EventConsumer) handle(ctx context.Context, raw []byte) error {
 	if env.OrderID == "" {
 		return nil
 	}
+	if env.EventType == "DeliveryFailed" {
+		eventID, err := NewEventULID()
+		if err != nil {
+			return err
+		}
+		out := EventEnvelope{
+			EventID:      eventID,
+			EventType:    TransitionEventType(StatusCancelled),
+			OccurredAt:   time.Now().UTC(),
+			TenantID:     env.TenantID,
+			Region:       env.Region,
+			RestaurantID: env.RestaurantID,
+			OrderID:      env.OrderID,
+			Payload: map[string]any{
+				"status":      StatusCancelled,
+				"source":      env.EventType,
+				"cause_event": env.EventID,
+			},
+		}
+		_, err = c.store.CancelFromDeliveryFailure(ctx, env.OrderID, out)
+		if err != nil && err != ErrConflict && err != ErrNotFound {
+			return err
+		}
+		return nil
+	}
 	eventID, err := NewEventULID()
 	if err != nil {
 		return err
@@ -178,8 +203,8 @@ func (c *EventConsumer) handle(ctx context.Context, raw []byte) error {
 		RestaurantID: env.RestaurantID,
 		OrderID:      env.OrderID,
 		Payload: map[string]any{
-			"status":     to,
-			"source":     env.EventType,
+			"status":      to,
+			"source":      env.EventType,
 			"cause_event": env.EventID,
 		},
 	}

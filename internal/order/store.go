@@ -43,9 +43,11 @@ CREATE TABLE IF NOT EXISTS orders (
   total          TEXT NOT NULL,
   items_json     JSONB NOT NULL,
   dropoff_json   JSONB,
+  pickup_json    JSONB,
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_json JSONB;
 CREATE INDEX IF NOT EXISTS orders_user_id_idx ON orders (user_id);
 CREATE INDEX IF NOT EXISTS orders_restaurant_id_idx ON orders (restaurant_id);
 CREATE INDEX IF NOT EXISTS orders_status_idx ON orders (status);
@@ -79,6 +81,13 @@ func (s *Store) CreateWithOutbox(ctx context.Context, o *Order, env EventEnvelop
 			return err
 		}
 	}
+	var pickupJSON []byte
+	if o.Pickup != nil {
+		pickupJSON, err = json.Marshal(o.Pickup)
+		if err != nil {
+			return err
+		}
+	}
 	payload, err := json.Marshal(env)
 	if err != nil {
 		return err
@@ -93,10 +102,10 @@ func (s *Store) CreateWithOutbox(ctx context.Context, o *Order, env EventEnvelop
 	_, err = tx.Exec(ctx, `
 INSERT INTO orders (
   order_id, tenant_id, user_id, restaurant_id, region, status, fulfillment,
-  currency, subtotal, tax, delivery_fee, total, items_json, dropoff_json, created_at, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+  currency, subtotal, tax, delivery_fee, total, items_json, dropoff_json, pickup_json, created_at, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
 		o.OrderID, o.TenantID, o.UserID, o.RestaurantID, o.Region, o.Status, o.Fulfillment,
-		o.Currency, o.Subtotal, o.Tax, o.DeliveryFee, o.Total, itemsJSON, dropoffJSON, o.CreatedAt, o.UpdatedAt,
+		o.Currency, o.Subtotal, o.Tax, o.DeliveryFee, o.Total, itemsJSON, dropoffJSON, pickupJSON, o.CreatedAt, o.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("insert order: %w", err)
@@ -116,7 +125,7 @@ VALUES ($1,$2,$3,$4,$5)`,
 func (s *Store) Get(ctx context.Context, orderID string) (*Order, error) {
 	row := s.pool.QueryRow(ctx, `
 SELECT order_id, tenant_id, user_id, restaurant_id, region, status, fulfillment,
-       currency, subtotal, tax, delivery_fee, total, items_json, dropoff_json, created_at, updated_at
+       currency, subtotal, tax, delivery_fee, total, items_json, dropoff_json, pickup_json, created_at, updated_at
 FROM orders WHERE order_id = $1`, orderID)
 	return scanOrder(row)
 }
@@ -124,7 +133,7 @@ FROM orders WHERE order_id = $1`, orderID)
 func (s *Store) List(ctx context.Context, userID, restaurantID, status string) ([]Order, error) {
 	q := `
 SELECT order_id, tenant_id, user_id, restaurant_id, region, status, fulfillment,
-       currency, subtotal, tax, delivery_fee, total, items_json, dropoff_json, created_at, updated_at
+       currency, subtotal, tax, delivery_fee, total, items_json, dropoff_json, pickup_json, created_at, updated_at
 FROM orders WHERE 1=1`
 	args := make([]any, 0, 3)
 	n := 1
@@ -171,7 +180,7 @@ func (s *Store) Transition(ctx context.Context, orderID, toStatus string, env Ev
 
 	row := tx.QueryRow(ctx, `
 SELECT order_id, tenant_id, user_id, restaurant_id, region, status, fulfillment,
-       currency, subtotal, tax, delivery_fee, total, items_json, dropoff_json, created_at, updated_at
+       currency, subtotal, tax, delivery_fee, total, items_json, dropoff_json, pickup_json, created_at, updated_at
 FROM orders WHERE order_id = $1 FOR UPDATE`, orderID)
 	o, err := scanOrder(row)
 	if err != nil {
@@ -239,9 +248,10 @@ func scanOrder(row scannable) (*Order, error) {
 	var o Order
 	var itemsJSON []byte
 	var dropoffJSON []byte
+	var pickupJSON []byte
 	err := row.Scan(
 		&o.OrderID, &o.TenantID, &o.UserID, &o.RestaurantID, &o.Region, &o.Status, &o.Fulfillment,
-		&o.Currency, &o.Subtotal, &o.Tax, &o.DeliveryFee, &o.Total, &itemsJSON, &dropoffJSON, &o.CreatedAt, &o.UpdatedAt,
+		&o.Currency, &o.Subtotal, &o.Tax, &o.DeliveryFee, &o.Total, &itemsJSON, &dropoffJSON, &pickupJSON, &o.CreatedAt, &o.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -259,5 +269,60 @@ func scanOrder(row scannable) (*Order, error) {
 		}
 		o.Dropoff = &d
 	}
+	if len(pickupJSON) > 0 && string(pickupJSON) != "null" {
+		var p Dropoff
+		if err := json.Unmarshal(pickupJSON, &p); err != nil {
+			return nil, err
+		}
+		o.Pickup = &p
+	}
 	return &o, nil
+}
+
+func (s *Store) CancelFromDeliveryFailure(ctx context.Context, orderID string, env EventEnvelope) (*Order, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	row := tx.QueryRow(ctx, `
+SELECT order_id, tenant_id, user_id, restaurant_id, region, status, fulfillment,
+       currency, subtotal, tax, delivery_fee, total, items_json, dropoff_json, pickup_json, created_at, updated_at
+FROM orders WHERE order_id = $1 FOR UPDATE`, orderID)
+	o, err := scanOrder(row)
+	if err != nil {
+		return nil, err
+	}
+	if o.Status == StatusCancelled || o.Status == StatusDelivered {
+		return o, nil
+	}
+	if !CanFailFromDelivery(o.Status) && !CanTransition(o.Status, StatusCancelled) {
+		return nil, fmt.Errorf("%w: %s → %s", ErrConflict, o.Status, StatusCancelled)
+	}
+
+	now := time.Now().UTC()
+	_, err = tx.Exec(ctx, `UPDATE orders SET status = $1, updated_at = $2 WHERE order_id = $3`, StatusCancelled, now, orderID)
+	if err != nil {
+		return nil, err
+	}
+	o.Status = StatusCancelled
+	o.UpdatedAt = now
+
+	payload, err := json.Marshal(env)
+	if err != nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `
+INSERT INTO order_outbox (event_id, event_type, topic, partition_key, payload_json)
+VALUES ($1,$2,$3,$4,$5)`,
+		env.EventID, env.EventType, "orders.events", o.RestaurantID, payload,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return o, nil
 }

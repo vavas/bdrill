@@ -92,12 +92,16 @@ func (m *MemoryStore) GetDeliveryByOrder(_ context.Context, orderID string) (*De
 func (m *MemoryStore) HasActiveDeliveryForCourier(_ context.Context, courierID string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.hasActiveLocked(courierID), nil
+}
+
+func (m *MemoryStore) hasActiveLocked(courierID string) bool {
 	for _, d := range m.deliveries {
 		if d.CourierID == courierID && isActiveStatus(d.Status) {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 func (m *MemoryStore) CreateCourier(_ context.Context, c *Courier) error {
@@ -120,11 +124,14 @@ func (m *MemoryStore) GetCourier(_ context.Context, courierID string) (*Courier,
 	return cloneCourier(c), nil
 }
 
-func (m *MemoryStore) ListCouriers(_ context.Context, restaurantID, status string) ([]Courier, error) {
+func (m *MemoryStore) ListCouriers(_ context.Context, tenantID, restaurantID, status string) ([]Courier, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []Courier
 	for _, c := range m.couriers {
+		if tenantID != "" && c.TenantID != tenantID {
+			continue
+		}
 		if restaurantID != "" && c.RestaurantID != restaurantID {
 			continue
 		}
@@ -165,19 +172,41 @@ func (m *MemoryStore) claimBusyLocked(courierID string, now time.Time) error {
 	return nil
 }
 
-func (m *MemoryStore) ReleaseCourierAvailable(_ context.Context, courierID string, now time.Time) error {
+func (m *MemoryStore) ReleaseCourierIfIdle(_ context.Context, courierID string, now time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.releaseLocked(courierID, now)
+	return m.releaseIfIdleLocked(courierID, now)
 }
 
-func (m *MemoryStore) releaseLocked(courierID string, now time.Time) error {
+func (m *MemoryStore) releaseIfIdleLocked(courierID string, now time.Time) error {
 	c, ok := m.couriers[courierID]
 	if !ok {
 		return ErrNotFound
 	}
+	if m.hasActiveLocked(courierID) {
+		return nil
+	}
 	c.Status = CourierAvailable
 	c.UpdatedAt = now
+	return nil
+}
+
+func (m *MemoryStore) PatchCourierIfIdle(_ context.Context, courierID, fromStatus string, next *Courier) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.couriers[courierID]
+	if !ok {
+		return ErrNotFound
+	}
+	if c.Status != fromStatus {
+		return ErrConflict
+	}
+	if next.Status == CourierAvailable || next.Status == CourierOffline {
+		if m.hasActiveLocked(courierID) {
+			return fmt.Errorf("%w: courier has an active delivery", ErrConflict)
+		}
+	}
+	m.couriers[courierID] = cloneCourier(next)
 	return nil
 }
 
@@ -208,7 +237,27 @@ func (m *MemoryStore) AssignUpdateAtomic(_ context.Context, d *Delivery, fromSta
 	m.deliveries[d.DeliveryID] = cloneDelivery(d)
 	m.appendOutboxLocked(env, d.RestaurantID)
 	if prevCourierID != "" && prevCourierID != newCourierID {
-		if err := m.releaseLocked(prevCourierID, now); err != nil {
+		if err := m.releaseIfIdleLocked(prevCourierID, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) TerminateAndRelease(_ context.Context, d *Delivery, env EventEnvelope, fromStatus string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.deliveries[d.DeliveryID]
+	if !ok {
+		return ErrNotFound
+	}
+	if cur.Status != fromStatus {
+		return ErrConflict
+	}
+	m.deliveries[d.DeliveryID] = cloneDelivery(d)
+	m.appendOutboxLocked(env, d.RestaurantID)
+	if d.CourierID != "" {
+		if err := m.releaseIfIdleLocked(d.CourierID, now); err != nil {
 			return err
 		}
 	}

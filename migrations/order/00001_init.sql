@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS orders (
   total          TEXT NOT NULL,
   items_json     JSONB NOT NULL,
   dropoff_json   JSONB,
+  pickup_json    JSONB,
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
