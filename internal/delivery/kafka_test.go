@@ -245,6 +245,79 @@ func TestRetryRejectsCancelledActiveDelivery(t *testing.T) {
 	}
 }
 
+type conflictOnceTerminateStore struct {
+	*MemoryStore
+	conflicts int
+}
+
+func (c *conflictOnceTerminateStore) TerminateAndRelease(ctx context.Context, d *Delivery, env EventEnvelope, fromStatus string, now time.Time) error {
+	if c.conflicts == 0 {
+		c.conflicts++
+		cur, err := c.GetDelivery(ctx, d.DeliveryID)
+		if err != nil {
+			return err
+		}
+		cur.Status = StatusPickedUp
+		cur.UpdatedAt = now
+		if err := c.UpdateDeliveryWithOutboxIfStatus(ctx, cur, env, fromStatus); err != nil {
+			return err
+		}
+		return ErrConflict
+	}
+	return c.MemoryStore.TerminateAndRelease(ctx, d, env, fromStatus, now)
+}
+
+func TestCancelledDeliveryRetrySurvivesCancelConflict(t *testing.T) {
+	ctx := context.Background()
+	inner := NewMemoryStore()
+	store := &conflictOnceTerminateStore{MemoryStore: inner}
+	svc := NewService(store)
+	courier, err := svc.CreateCourier(ctx, CreateCourierRequest{
+		TenantID: "brand-acme", Name: "C", Phone: "+1", RestaurantID: testRST, Lat: 52.5201, Lng: 13.4051,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := CreateDeliveryRequest{
+		OrderID: "ord_cancel_conflict", TenantID: "brand-acme", RestaurantID: testRST, Region: "eu",
+		Pickup: AddressPoint{Lat: 52.52, Lng: 13.405}, Dropoff: AddressPoint{Lat: 52.53, Lng: 13.41},
+	}
+	d, err := svc.CreateFromOrder(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkOrderCancelled(ctx, req.OrderID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPendingAssignment(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RetryPendingAssignments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := inner.GetDelivery(ctx, d.DeliveryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusFailed {
+		t.Fatalf("cancelled delivery stayed %s", got.Status)
+	}
+	freed, err := inner.GetCourier(ctx, courier.CourierID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if freed.Status != CourierAvailable {
+		t.Fatalf("courier=%s", freed.Status)
+	}
+	pending, err := inner.ListPendingAssignments(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("pending leftover=%v", pending)
+	}
+}
+
 func TestRetryPendingAssignmentsSkipsBlockedBatch(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()

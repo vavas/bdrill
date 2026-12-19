@@ -247,35 +247,53 @@ func (s *Service) AssignCourier(ctx context.Context, deliveryID string, courierI
 }
 
 // CancelByOrder fails an active delivery for a cancelled order and releases the courier.
+// The pending assignment is deleted only after the delivery is terminal, so a CAS
+// conflict cannot drop the parked retry.
 func (s *Service) CancelByOrder(ctx context.Context, orderID string) (*Delivery, error) {
 	if err := s.store.MarkOrderCancelled(ctx, orderID); err != nil {
 		return nil, err
 	}
-	if err := s.store.DeletePendingAssignment(ctx, orderID); err != nil {
-		return nil, err
-	}
-	d, err := s.store.GetDeliveryByOrder(ctx, orderID)
-	if err != nil {
-		if err == ErrNotFound {
-			return nil, nil
+	for attempt := 0; attempt < 5; attempt++ {
+		d, err := s.store.GetDeliveryByOrder(ctx, orderID)
+		if err != nil {
+			if err == ErrNotFound {
+				if delErr := s.store.DeletePendingAssignment(ctx, orderID); delErr != nil {
+					return nil, delErr
+				}
+				return nil, nil
+			}
+			return nil, err
 		}
-		return nil, err
+		if d.Status == StatusDelivered || d.Status == StatusFailed {
+			healed, err := s.healCourierRelease(ctx, d)
+			if err != nil {
+				return nil, err
+			}
+			if delErr := s.store.DeletePendingAssignment(ctx, orderID); delErr != nil {
+				return nil, delErr
+			}
+			return healed, nil
+		}
+		from := d.Status
+		now := time.Now().UTC()
+		d.Status = StatusFailed
+		d.UpdatedAt = now
+		env, err := s.assignmentEnvelope(d, TransitionEventType(StatusFailed), now)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.store.TerminateAndRelease(ctx, d, env, from, now); err != nil {
+			if err == ErrConflict {
+				continue
+			}
+			return nil, err
+		}
+		if delErr := s.store.DeletePendingAssignment(ctx, orderID); delErr != nil {
+			return nil, delErr
+		}
+		return d, nil
 	}
-	if d.Status == StatusDelivered || d.Status == StatusFailed {
-		return s.healCourierRelease(ctx, d)
-	}
-	from := d.Status
-	now := time.Now().UTC()
-	d.Status = StatusFailed
-	d.UpdatedAt = now
-	env, err := s.assignmentEnvelope(d, TransitionEventType(StatusFailed), now)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.store.TerminateAndRelease(ctx, d, env, from, now); err != nil {
-		return nil, err
-	}
-	return d, nil
+	return nil, ErrConflict
 }
 
 func (s *Service) applyAssignment(d *Delivery, courier *Courier, status string, now time.Time) {
